@@ -21,7 +21,7 @@ The wrist camera is never put on the board (unless --fixed-wrist): until the tab
 position, and WP3 skips the wrist view meanwhile. A mount that would put the camera more than MAX_MOUNT from
 link_eef is refused (wrong calibration files?) and the wrist stays unpublished.
 
-  python3 wrist_mount_tf.py <wp3_board_dir>/current_board_tf.json [--fixed-wrist]
+  python3 wrist_mount_tf.py <wp3_board_dir>/current_board_tf.json [--fixed-wrist] [--follow ~/twin_calibration/last_camera_cal.txt]
 """
 import argparse
 import json
@@ -125,11 +125,31 @@ def check_mount(M):
     return True, ''
 
 
+def followed_fit(follow_file):
+    """current_board_tf.json of the Step A folder named in follow_file (last_camera_cal.txt), or None."""
+    try:
+        d = open(follow_file, encoding='utf-8').read().strip()
+    except OSError:
+        return None
+    p = os.path.join(d, 'current_board_tf.json') if d else ''
+    return p if p and os.path.isfile(p) else None
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('fit', help='current_board_tf.json from the camera calibration (WP3 Stage A)')
     ap.add_argument('--wrist-link', default='wrist_link')
     ap.add_argument('--fixed-wrist', action='store_true', help='keep the wrist camera fixed on the board (old way)')
+    ap.add_argument('--follow', default=None, metavar='LAST_CAL_TXT',
+                    help='reload the camera fit when this file (~/twin_calibration/last_camera_cal.txt) names a new '
+                         'Step A folder, e.g. after the GUI Recalibrate button')
     args = ap.parse_args()
     try:
         links = load_fit(args.fit)
@@ -170,12 +190,33 @@ def main():
         for l in links))
     T_home = fk_eef(HOME_Q)
     T_world_table, mount, waited_logged, next_check = None, None, False, 0.0
+    fit_path = os.path.abspath(args.fit)
+    follow_mtime = _mtime(args.follow) if args.follow else None
+    if args.follow:
+        log.info(f'following {args.follow}: a new camera calibration is picked up without a restart')
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.1)
-            if not on_arm or time.monotonic() < next_check:
+            if time.monotonic() < next_check:
                 continue
             next_check = time.monotonic() + 1.0
+            if args.follow and _mtime(args.follow) != follow_mtime:
+                follow_mtime = _mtime(args.follow)
+                new = followed_fit(args.follow)
+                if new and os.path.abspath(new) != fit_path:
+                    try:
+                        new_links = load_fit(new)
+                    except (OSError, ValueError, TypeError) as e:
+                        log.error(f'new camera calibration {new} rejected ({e}); keeping {fit_path}')
+                    else:
+                        links, fit_path = new_links, os.path.abspath(new)
+                        on_arm = args.wrist_link in links and not args.fixed_wrist
+                        T_world_table = None                     # forces the wrist mount to be recomputed below
+                        log.warning(f'camera calibration changed: now {fit_path}')
+                        if not on_arm:
+                            publish(None)
+            if not on_arm:
+                continue
             try:
                 t = tf.lookup_transform(WORLD, TABLE, Time())
             except Exception:                                      # noqa: BLE001
@@ -200,7 +241,7 @@ def main():
             publish(mount)
             os.makedirs(os.path.dirname(RECORD), exist_ok=True)
             with open(RECORD, 'w', encoding='utf-8') as f:
-                json.dump({'fit': os.path.abspath(args.fit), 'home_q': list(HOME_Q),
+                json.dump({'fit': fit_path, 'home_q': list(HOME_Q),
                            'world_to_jenga_table': T_world_table.tolist(),
                            'link_eef_to_wrist_link': mount.tolist(), 'stamp_wall': time.time()}, f, indent=1)
             log.info(f'wrist camera: on the arm, {np.linalg.norm(mount[:3, 3]) * 100:.1f} cm from {EEF} '

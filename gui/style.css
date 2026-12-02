@@ -129,7 +129,7 @@ kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .toasts { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); display: grid; gap: 8px; z-index: 20; }
 .toast { padding: 10px 16px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line);
   box-shadow: 0 8px 20px rgba(0,0,0,0.4); animation: fade 4s forwards; white-space: nowrap; }
-.toast.good { border-color: rgba(63,185,80,0.6); } .toast.warn { border-color: rgba(210,153,34,0.6); }
+.toast.good { border-color: rgba(63,185,80,0.6); } .toast.warn { border-color: rgba(210,153,34,0.6); } .toast.bad { border-color: rgba(255,69,58,0.7); }
 @keyframes fade { 0% { opacity: 0; transform: translateY(-6px); } 8%, 80% { opacity: 1; transform: none; } 100% { opacity: 0; } }
 
 @media (max-width: 1100px) { .card { width: 290px; } .pills { display: none; } }
@@ -208,6 +208,14 @@ body.splash-on main { inset: 0; }
 .calib button { border: 0; border-radius: 980px; padding: 10px 22px; background: #0071e3; color: #fff; font-weight: 600;
   font-size: 15px; cursor: pointer; }
 .calib button:hover { background: #0077ed; }
+.calib-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.calib button.calib-cancel { background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid rgba(255,255,255,0.16); }
+.calib button.calib-cancel:hover { background: rgba(255,69,58,0.18); border-color: rgba(255,69,58,0.5); }
+.calib-answer { width: 100%; box-sizing: border-box; margin: 0 0 14px; padding: 9px 12px; border-radius: 10px;
+  border: 1px solid rgba(255,255,255,0.18); background: rgba(0,0,0,0.35); color: var(--text); font-size: 15px; }
+.calib-answer:focus { outline: 2px solid #2997ff; outline-offset: 1px; }
+.calib .hidden, .calib-answer.hidden { display: none; }
+.tool.busy { border-color: rgba(255,159,10,0.6); color: #ff9f0a; }
 
 /* ---------------- v6: gripper angle and single-joint controls ---------------- */
 .card h4 .h4note { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; color: #6e6e73; }

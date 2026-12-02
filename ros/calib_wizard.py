@@ -25,6 +25,7 @@ import time
 import uuid
 
 import rclpy
+import rclpy.signals
 from rclpy.node import Node
 from std_msgs.msg import String
 
@@ -44,13 +45,15 @@ def corner_distance(a, b):
 
 
 class Wizard(Node):
-    def __init__(self):
+    def __init__(self, terminal=True):
         super().__init__('twin_calib_wizard')
+        self.terminal = terminal             # False (--no-terminal, GUI Recalibrate button): only the app answers
         self.prompt_pub = self.create_publisher(String, '/twin/calib_prompt', 10)
         self.lease_pub = self.create_publisher(String, '/twin/touch_off_lease', 10)
         self.gate = GateClient(self)
         self.state = None
         self.capture = threading.Event()
+        self.answer = ''                     # typed answer from the app's calibration card ('answer:<text>')
         self.create_subscription(String, '/twin/state', self.on_state, 10)
         self.create_subscription(String, '/twin/calib', self.on_calib, 10)
 
@@ -61,7 +64,12 @@ class Wizard(Node):
             pass
 
     def on_calib(self, msg):
-        if msg.data.strip().lower() in ('capture', 'next', 'ok'):
+        data = msg.data.strip()
+        if data.lower() in ('capture', 'next', 'ok'):
+            self.answer = ''
+            self.capture.set()
+        elif data.lower().startswith('answer:'):
+            self.answer = data[len('answer:'):].strip()
             self.capture.set()
 
     def go_home_gated(self, timeout_s: float = 120.0) -> dict:
@@ -79,18 +87,21 @@ class Wizard(Node):
         payload.update(extra)
         self.lease_pub.publish(String(data=json.dumps(payload)))
 
-    def show(self, title, text, capture=False, button='Continue'):
-        """Prompt in the terminal and in the app."""
-        print(f'\n=== {title} ===\n{text}')
-        self.prompt_pub.publish(String(data=json.dumps(
-            {'title': title, 'text': text, 'capture': capture, 'button': button})))
+    def show(self, title, text, capture=False, button='Continue', ask_text=None):
+        """Prompt in the terminal and in the app. ask_text: placeholder for an optional typed answer in the app."""
+        print(f'\n=== {title} ===\n{text}', flush=True)
+        payload = {'title': title, 'text': text, 'capture': capture, 'button': button}
+        if ask_text:
+            payload['ask_text'] = ask_text
+        self.prompt_pub.publish(String(data=json.dumps(payload)))
 
     def clear(self):
         self.prompt_pub.publish(String(data=json.dumps({'title': ''})))
 
     def wait(self, hint='Press Enter here, or the button in the app'):
-        """Wait for Enter (terminal) or the app's button. Returns what was typed (empty from the app)."""
+        """Wait for Enter (terminal) or the app's button. Returns what was typed (terminal, or the app's text box)."""
         self.capture.clear()
+        self.answer = ''
         typed = {}
 
         def read():
@@ -99,9 +110,10 @@ class Wizard(Node):
             except EOFError:
                 typed['v'] = ''
             self.capture.set()
-        threading.Thread(target=read, daemon=True).start()
+        if self.terminal:
+            threading.Thread(target=read, daemon=True).start()
         self.capture.wait()
-        return typed.get('v', '').strip()
+        return (typed.get('v') or self.answer or '').strip()
 
     def fingertip(self):
         s = self.state or {}
@@ -155,7 +167,7 @@ def step_a(w, wp3_dir, ref):
                'Is corner 0 on the SAME physical corner in all three?\n'
                '  - yes: press Enter (or the button)\n'
                '  - no: type the camera(s) where it is on the opposite corner, e.g.  third   or   wrist tripod',
-               button='Yes, all the same')
+               button='Yes, all the same', ask_text='cameras with corner 0 on the opposite corner, e.g. third')
         answer = w.wait('Enter = yes, or type camera names').lower().split()
         wrong = [a for a in answer if a in ('wrist', 'tripod', 'third')]
         if wrong:
@@ -224,7 +236,7 @@ def step_b(w, pitch_mm):
             if bad:
                 w.show('That does not look like the right corner',
                        'Distance check failed (' + '; '.join(bad) + ').\nType r to redo this corner, or press Enter to '
-                       'keep it anyway.', button='Keep it')
+                       'keep it anyway.', button='Keep it', ask_text='r = redo this corner')
                 if w.wait('r = redo, Enter = keep').lower() == 'r':
                     continue
             i += 1
@@ -270,6 +282,8 @@ def main():
     ap.add_argument('--ref', required=True, help='board orientation reference JSON')
     ap.add_argument('--pitch-mm', type=float, default=20.0)
     ap.add_argument('--skip-a', default=None, help='use this Step A folder and only do Step B')
+    ap.add_argument('--no-terminal', action='store_true',
+                    help='answers come only from the app (GUI Recalibrate button via calib_launcher.py)')
     args = ap.parse_args()
 
     def _on_term(_signum, _frame):
@@ -277,9 +291,21 @@ def main():
 
     signal.signal(signal.SIGTERM, _on_term)
 
-    rclpy.init()
-    w = Wizard()
-    threading.Thread(target=rclpy.spin, args=(w,), daemon=True).start()
+    # Our own SIGINT/SIGTERM handling: rclpy's handler would shut the context down first, and the touch-off lease
+    # release in step_b's `finally` could then no longer be published.
+    rclpy.init(signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
+    w = Wizard(terminal=not args.no_terminal)
+    from rclpy.executors import SingleThreadedExecutor
+    executor = SingleThreadedExecutor()
+    executor.add_node(w)
+
+    def _spin():
+        try:
+            executor.spin()
+        except Exception:                                  # noqa: BLE001  (context shut down at exit)
+            pass
+    spin_thread = threading.Thread(target=_spin, daemon=True)
+    spin_thread.start()
     time.sleep(1.0)
     try:
         cal = args.skip_a or step_a(w, args.wp3, args.ref)
@@ -310,6 +336,11 @@ def main():
         w.clear()
         return 1
     finally:
+        # stop the spin thread BEFORE tearing down: a still-spinning executor at interpreter exit aborts the process
+        # ("terminate called without an active exception"), which would turn a successful run into a crash code
+        time.sleep(0.2)                                    # let the last prompt / lease release go out
+        executor.shutdown(timeout_sec=2.0)
+        spin_thread.join(timeout=2.0)
         w.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

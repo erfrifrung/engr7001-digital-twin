@@ -257,6 +257,23 @@ def _finite_float(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+CALIB_ANSWER_WORDS = frozenset({'wrist', 'tripod', 'third', 'r', 'b'})
+
+
+def calib_wizard_message(val: Any) -> str | None:
+    """What a browser may send to calib_wizard.py on /twin/calib: capture/next/ok, or 'answer:<words>' where every
+    word is a camera role (corner-0 flips) or r / b (redo / back). Anything else is dropped."""
+    s = str(val or '').strip()
+    if s in ('capture', 'next', 'ok'):
+        return s
+    if not s.lower().startswith('answer:') or len(s) > 64:
+        return None
+    words = s[len('answer:'):].lower().split()
+    if not words or len(words) > 3 or any(w not in CALIB_ANSWER_WORDS for w in words):
+        return None
+    return 'answer:' + ' '.join(words)
+
+
 class SceneNode(Node):
     def __init__(self, pc_hub: WSClientHub, ros_hub: WSClientHub, *, transform_cloud_world: bool = False):
         super().__init__('twin_gui_server')
@@ -432,8 +449,8 @@ class SceneNode(Node):
             return
 
         if topic == '/twin/calib':
-            val = str(msg.get('data', ''))
-            if val in ('capture', 'next', 'ok'):
+            val = calib_wizard_message(msg.get('data', ''))
+            if val is not None:
                 pub.publish(String(data=val))
             return
 

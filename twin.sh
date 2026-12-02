@@ -337,8 +337,14 @@ if [ $LIVE = 1 ] && [ -z "$REPLAY" ]; then
   if ros2 node list 2>/dev/null | grep -q '/wp3_hazem_static_board$'; then
     die "WP3's publish_board_tf.py is running: stop it first (twin.sh now publishes the camera positions, wrist on the arm)"
   fi
+  # a wrist_mount_tf.py left from an earlier run or started by hand would publish a second (maybe older) camera fit
+  if ros2 node list 2>/dev/null | grep -q '/twin_camera_positions$'; then
+    die "a camera-position publisher (wrist_mount_tf.py, node twin_camera_positions) is already running: stop it first (pgrep -af wrist_mount_tf)"
+  fi
   if [ -n "$CAM_BOARD_TF" ] && [ -f "$CAM_BOARD_TF" ]; then
     CAM_TF_ARGS=("$CAM_BOARD_TF"); [ $FIXED_WRIST = 1 ] && CAM_TF_ARGS+=(--fixed-wrist)
+    # follow last_camera_cal.txt (GUI Recalibrate writes it) unless the operator pinned a fit with WP3_BOARD_TF
+    [ -z "${WP3_BOARD_TF:-}" ] && CAM_TF_ARGS+=(--follow "$HOME/twin_calibration/last_camera_cal.txt")
     spawn camera_tf camera_tf.log python3 "$ROS/wrist_mount_tf.py" "${CAM_TF_ARGS[@]}"
     say "camera positions: $CAM_BOARD_TF ($([ $FIXED_WRIST = 1 ] && echo 'wrist FIXED on the board' || echo 'wrist on the arm'))"
   else
@@ -378,6 +384,10 @@ CALIB_ARGS=(--board-thickness-mm "$BOARD_THICK" --out "$ROS/wp3_table_tf.yaml")
 [ -n "${WP3_BOARD_TF:-}" ] && CALIB_ARGS+=(--board-tf "$WP3_BOARD_TF")
 [ $AUTO_CALIB = 1 ] && CALIB_ARGS+=(--auto-calibrate --yes)
 spawn self_calib self_calib.log python3 fiducial_self_calib.py "${CALIB_ARGS[@]}"
+# GUI "Recalibrate" button: runs calib_wizard.py on request (typed YES / TABLE in the app); every motion still gated
+if [ $LIVE = 1 ] && [ -z "$REPLAY" ] && [ -n "$WP3_DIR" ]; then
+  spawn calib_launcher calib_launcher.log python3 calib_launcher.py --wp3 "$WP3_DIR" --log-dir "$LOGS"
+fi
 
 ETEE_ARGS=(--bind "$ETEE_BIND" --port "$ETEE_PORT")
 for ip in "${ETEE_ALLOW_IPS[@]}"; do ETEE_ARGS+=(--allow-ip "$ip"); done
@@ -413,7 +423,9 @@ say "ready: http://localhost:$GUI_PORT   logs: $LOGS"
 if [ $CALIBRATE = 1 ]; then
   [ -n "$WP3_DIR" ] || die "--calibrate needs WP3_DIR for register_board.py and board reference"
   REF="$(find "$WP3_DIR/.." "$WP3_DIR/../.." ~ -maxdepth 5 -name '*board_orientation_reference.json' 2>/dev/null | head -1 || true)"
-  [ -f "$REF" ] || die "board_orientation_reference.json not found for calib_wizard.py"
+  # no saved reference: the current camera fit's diagnostics seed register_board.py's corner order just as well
+  [ -f "$REF" ] || REF="${CAM_BOARD_TF:-$(ls -t "$HOME"/wp3_board_*/current_board_tf.json 2>/dev/null | head -1)}"
+  [ -f "$REF" ] || die "no board orientation reference (board_orientation_reference.json or a previous current_board_tf.json)"
   say "Starting guided calibration wizard (touch_off lease active during Step B only)"
   (cd "$ROS" && python3 calib_wizard.py --wp3 "$WP3_DIR" --ref "$REF") || warn "calib_wizard exited with non-zero status"
 fi

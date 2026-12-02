@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>xArm Digital Twin</title>
 <link rel="stylesheet" href="vendor/fonts/inter.css">
-<link rel="stylesheet" href="style.css?v=16">
+<link rel="stylesheet" href="style.css?v=17">
 <script type="importmap">
 { "imports": {
     "three": "./vendor/three/build/three.module.js",
@@ -50,6 +50,7 @@
   </nav>
   <div class="tools">
     <button id="btn-layers" class="tool" title="Perception &amp; Autonomy Layers (L)">Layers</button>
+    <button id="btn-recalib" class="tool" title="Guided recalibration: cameras + table (or table only), without restarting the twin">Recalibrate</button>
     <button id="rec" class="tool rec" title="Record session for instant GUI replay (twin_media)"><i></i><span>Rec</span></button>
     <button id="replay-open" class="tool icon" title="Replay a recorded session"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/><path d="M10 9l5 3-5 3z" class="fill"/></svg></button>
     <button id="health-open" class="tool icon" title="System health: response time, tracking error, data rate"><svg viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg></button>
@@ -323,11 +324,15 @@
     <h2 id="calib-title"></h2>
     <p id="calib-text"></p>
     <div class="calib-tip" id="calib-tip"></div>
-    <button id="calib-btn">Continue</button>
+    <input id="calib-answer" class="calib-answer hidden" type="text" maxlength="40" autocomplete="off" spellcheck="false">
+    <div class="calib-actions">
+      <button id="calib-btn">Continue</button>
+      <button id="calib-cancel" class="calib-cancel hidden" title="Stop the guided recalibration (nothing is saved)">Cancel calibration</button>
+    </div>
   </div>
   <div class="toasts" id="toasts"></div>
 </main>
 
-<script type="module" src="app.js?v=16"></script>
+<script type="module" src="app.js?v=17"></script>
 </body>
 </html>

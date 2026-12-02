@@ -175,6 +175,8 @@ function subscribeAll() {
     } else if (e.event === 'CALIB_CLEARANCE_RESTORED') {
       toast('Calibration touch-off clearance restored', 'good');
       log(`<b>Calibration</b> normal table clearance restored (${e.reason || 'done'})`);
+    } else if (typeof e.event === 'string' && e.event.startsWith('RECALIB_')) {
+      onRecalibEvent(e);
     }
   });
   makeTopic('/twin/motion_result', 'std_msgs/msg/String').subscribe((m) => {
@@ -483,6 +485,11 @@ function showCalib(c) {
   $('calib-title').textContent = c.title;
   $('calib-text').textContent = c.text || '';
   $('calib-btn').textContent = (c.button || 'Continue') + (c.capture ? '  (P)' : '');
+  const ans = $('calib-answer');
+  ans.value = '';
+  ans.placeholder = c.ask_text || '';
+  ans.classList.toggle('hidden', !c.ask_text);
+  $('calib-cancel').classList.toggle('hidden', !recalibRunning);
   showCalibTip();
   log(`<b>Calibration</b> ${c.title}`);
 }
@@ -493,11 +500,79 @@ function showCalibTip() {
 }
 function captureCalib() {
   if (!topics.calib || !calib) return;
-  topics.calib.publish({ data: 'capture' });
+  const typed = calib.ask_text ? $('calib-answer').value.trim().toLowerCase() : '';
+  topics.calib.publish({ data: typed ? `answer:${typed}` : 'capture' });
   play('tick');
-  toast(calib.capture ? 'Point captured' : 'OK', 'good');
+  toast(typed ? `Sent: ${typed}` : (calib.capture ? 'Point captured' : 'OK'), 'good');
 }
 $('calib-btn').addEventListener('click', captureCalib);
+$('calib-answer').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); captureCalib(); } });
+
+// Recalibrate button (ros/calib_launcher.py runs calib_wizard.py while the twin keeps running)
+let recalibRunning = false;
+function setRecalibRunning(on) {
+  recalibRunning = on;
+  const b = $('btn-recalib');
+  b.textContent = on ? 'Recalibrating…' : 'Recalibrate';
+  b.classList.toggle('busy', on);
+  b.title = on ? 'Guided recalibration running: click to cancel it' : 'Guided recalibration: cameras + table (or table only), without restarting the twin';
+  $('calib-cancel').classList.toggle('hidden', !on);
+}
+function cancelRecalib() {
+  if (!topics.calibCmd) return;
+  if (!confirm('Cancel the guided recalibration? Nothing from this run is saved; the current calibration stays active.')) return;
+  topics.calibCmd.publish({ data: JSON.stringify({ cmd: 'recalibrate_cancel' }) });
+}
+$('btn-recalib').addEventListener('click', () => {
+  if (!topics.calibCmd) { toast('Not connected to the twin yet', 'warn'); return; }
+  if (recalibRunning) { cancelRecalib(); return; }
+  const ans = prompt(
+    'Guided recalibration (the twin keeps running):\n\n'
+    + '  1. Cameras: lay the 8x6 checkerboard flat on the table. The ARM MOVES TO HOME, then all three cameras measure the board.\n'
+    + '  2. Table: you jog the fingertip onto 4 board corners (touch-off limited to 5 mm/s, 2.5 N stop) and press Capture.\n\n'
+    + 'Supervisor present, E-stop in reach, workspace clear.\n'
+    + 'Type YES for cameras + table, or TABLE for the table only:');
+  if (ans === null) return;
+  const token = ans.trim().toUpperCase();
+  if (token !== 'YES' && token !== 'TABLE') { toast('Recalibration not started (type YES or TABLE)', 'warn'); return; }
+  topics.calibCmd.publish({ data: JSON.stringify({ cmd: 'recalibrate', yes_token: token }) });
+  toast('Recalibration requested…');
+});
+$('calib-cancel').addEventListener('click', cancelRecalib);
+function onRecalibEvent(e) {
+  const short = (p) => (p ? String(p).split('/').pop() : '');
+  switch (e.event) {
+    case 'RECALIB_STARTED':
+      setRecalibRunning(true);
+      toast(e.mode === 'table' ? 'Table recalibration started' : 'Recalibration started: cameras, then table', 'good');
+      log(`<b>Recalibration</b> started (${e.mode}; reference ${short(e.reference)})`);
+      break;
+    case 'RECALIB_DONE':
+      setRecalibRunning(false);
+      toast('Recalibration done: new calibration active', 'good');
+      log(`<b>Recalibration</b> done in ${e.seconds} s (cameras: ${short(e.camera_cal)})`);
+      break;
+    case 'RECALIB_CANCELLING':
+      toast('Cancelling recalibration…');
+      break;
+    case 'RECALIB_CANCELLED':
+      setRecalibRunning(false);
+      toast('Recalibration cancelled: previous calibration kept', 'warn');
+      log('<b>Recalibration</b> cancelled');
+      break;
+    case 'RECALIB_FAILED':
+      setRecalibRunning(false);
+      toast(`Recalibration failed (exit ${e.exit_code}); see ${short(e.log)}`, 'bad');
+      log(`<b>Recalibration</b> failed: ${e.log}`);
+      break;
+    case 'RECALIB_REFUSED':
+      toast(`Recalibration refused: ${e.reason}`, 'warn');
+      log(`<b>Recalibration</b> refused: ${e.reason}`);
+      break;
+    default:
+      break;
+  }
+}
 
 function goHome() {
   if (!topics.motionReq) { toast('Not connected to the twin yet', 'warn'); return; }
