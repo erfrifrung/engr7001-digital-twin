@@ -196,6 +196,9 @@ def test_cbf_hold_inside_stop_distance():
     assert r['hold'] and r['speed_scale'] == 0.0 and np.allclose(r['velocity'], 0.0)
     t = ep.evaluate_semantic_caution(_payload((0, 0, 0)), 1.0, 0.9, clearance=cfg, tcp_xyz=tcp, move_dir=[1, 0, 0])
     assert t['velocity_scale'] == pytest.approx(cfg.hold_tangential_scale)
+    assert not t['hold'] and t['inside_stop'] and t['speed_scale'] == pytest.approx(cfg.hold_tangential_scale)
+    back = ep.evaluate_semantic_caution(_payload((0, 0, 0)), 1.0, 0.9, clearance=cfg, tcp_xyz=tcp, move_dir=[0, 1, 0])
+    assert not back['hold'] and back['speed_scale'] > 0.0, 'operator must be able to retreat from a hand'
     on = ep.evaluate_semantic_caution(_payload((0, 0, 0)), 1.0, 0.9, clearance=cfg, tcp_xyz=[0, 0, 0], move_dir=[1, 0, 0])
     assert np.allclose(on['velocity'], 0.0) and on['speed_scale'] == 0.0
 

@@ -870,7 +870,10 @@ def evaluate_semantic_caution(
         velocity_scale=round(float(np.linalg.norm(v_out)) / vn, 4),
         cbf_method=info['method'],
         binding=list(info['binding']),
-        hold=bool(max_norm is not None),
+        # hold only when the command must stop; inside stop_m, retreat/tangential motion still moves at
+        # hold_tangential_scale so the operator can back away from the hand.
+        hold=bool(info['uniform_scale'] <= 0.0),
+        inside_stop=bool(max_norm is not None),
     )
     out['reason'] = 'human_hand_hold' if out['hold'] else 'human_hand_cbf'
     return out
