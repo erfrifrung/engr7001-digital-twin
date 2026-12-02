@@ -403,7 +403,10 @@ else
   say "GUI uses built-in /ws/ros endpoint (Origin-checked, allow-listed topics)"
 fi
 cd "$HERE/gui"
-spawn gui gui.log python3 twin_gui_server.py --bind "$BIND" --port "$GUI_PORT" --pc-port "$PC_PORT" "${ORIGINS[@]}"
+GUI_FLAGS=()   # board-on-table reminder: a warning on the real arm, silent while calibrating
+[ "$MODE" = real ] && GUI_FLAGS+=(--real)
+{ [ $CALIBRATE = 1 ] || [ $AUTO_CALIB = 1 ]; } && GUI_FLAGS+=(--calibrating)
+spawn gui gui.log python3 twin_gui_server.py --bind "$BIND" --port "$GUI_PORT" --pc-port "$PC_PORT" "${ORIGINS[@]}" "${GUI_FLAGS[@]}"
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$GUI_PORT/" && break; sleep 0.5; done
 alive $HOLD_PID || die "the motion authority stopped: see $LOGS/etee_hold.log"
 say "ready: http://localhost:$GUI_PORT   logs: $LOGS"

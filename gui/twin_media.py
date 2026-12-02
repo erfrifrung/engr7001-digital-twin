@@ -2,7 +2,10 @@
 
 CameraHub   finds every colour camera topic (sensor_msgs/Image) by itself, streams it to the browser as MJPEG
             (/stream/<camera>.mjpg) with shared once-per-frame JPEG encoding capped at <= 15 Hz for up to 4
-            concurrent clients per camera, and projects the twin's blocks into each camera image (/overlay/<cam>.json).
+            concurrent clients per camera, and projects the twin's blocks into each camera image (/overlay/<cam>.json)
+            together with WP3's YOLOE mask outlines (16-vertex polygons, class-coloured in the browser).
+BoardGuard  (semantic_overlay.py) reminds the operator when the calibration checkerboard is still on the table
+            during a real-arm run; published to the browser as /twin/board_guard (advisory, never moves the arm).
 Recorder    writes a session (joints, twin state, scene, events) to ~/twin_recordings/<time>.jsonl plus a CSV
             summary for graphs; the GUI can list and replay them.
 Health      live numbers for the health panel: joint-state rate and age, trajectory tracking error at the
@@ -16,10 +19,12 @@ import threading
 import time
 
 import numpy as np
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import String
+
+from semantic_overlay import BoardGuard, SemanticMaskCache
 
 try:
     import cv2
@@ -285,13 +290,23 @@ class CameraHub:
         if cam is None:
             return {'error': 'no such camera'}
         info = cam.info
+        # YOLOE outlines are already in pixels: draw them even when the camera has no calibration or TF yet
+        if info is not None:
+            img_w, img_h = info.width, info.height
+        elif cam.msg is not None:
+            img_w, img_h = cam.msg.width, cam.msg.height
+        else:
+            img_w = img_h = 0
+        cache = getattr(self.node, 'semantic_masks', None)
+        masks = cache.for_camera(cid, img_w, img_h, time.monotonic()) if (cache is not None and img_w and img_h) else []
         if info is None:
-            return {'error': 'no camera_info yet (camera not calibrated)'}
+            return {'error': 'no camera_info yet (camera not calibrated)', 'w': img_w, 'h': img_h, 'masks': masks}
         frame = cam.msg.header.frame_id if cam.msg is not None and cam.msg.header.frame_id else info.header.frame_id
         try:
             t = self.node.tf.lookup_transform(frame, 'world', Time())
         except Exception as e:                             # noqa: BLE001
-            return {'error': f'no transform world -> {frame} (camera position unknown)', 'detail': str(e)[:120]}
+            return {'error': f'no transform world -> {frame} (camera position unknown)', 'detail': str(e)[:120],
+                    'w': img_w, 'h': img_h, 'masks': masks}
         tr, ro = t.transform.translation, t.transform.rotation
         q = (ro.x, ro.y, ro.z, ro.w)
         fx, fy, cx, cy = info.k[0], info.k[4], info.k[2], info.k[5]
@@ -315,7 +330,7 @@ class CameraHub:
                 continue
             boxes.append({'id': o['id'], 'held': bool(o.get('held')), 'pts': pts})
         return {'camera': cid, 'w': info.width, 'h': info.height, 'boxes': boxes,
-                'tip': project(tip) if tip else None}
+                'tip': project(tip) if tip else None, 'masks': masks}
 
 
 class Recorder:
@@ -465,6 +480,59 @@ def attach(node):
 
     node.create_subscription(JointState, '/joint_states', on_js, 10)
     node.create_subscription(String, '/twin/state', on_state, 10)
+    attach_semantics(node)
     node.cameras = CameraHub(node)
     node.recorder = Recorder(node)
     node.create_subscription(String, '/twin/object_events', lambda m: node.recorder.event(m.data), 10)
+
+
+def attach_semantics(node):
+    """YOLOE mask outlines for the camera overlay + the calibration-board pre-flight reminder."""
+    node.semantic_masks = SemanticMaskCache()
+    node.board_guard = BoardGuard()
+    node.motion_authority = {}
+    node._board_guard_sig = None
+
+    def on_gpu(msg):
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(d, dict):
+            return
+        now = time.monotonic()
+        node.semantic_masks.update(d, now)
+        node.board_guard.update(d, now)
+
+    def on_authority(msg):
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        if isinstance(d, dict):
+            node.motion_authority = d
+
+    def status():
+        st = node.twin_state or {}
+        auth = node.motion_authority or {}
+        fresh_state = node.twin_state_time and time.monotonic() - node.twin_state_time < 2.0
+        real = bool(getattr(node, 'launch_real', False) or auth.get('real'))
+        calibrating = bool(getattr(node, 'launch_calibrating', False) or auth.get('active_calibration_enabled')
+                           or (fresh_state and st.get('touch_off_active')))
+        return node.board_guard.status(time.monotonic(), real=real, armed=bool(fresh_state and st.get('armed')),
+                                       calibrating=calibrating)
+
+    def tick():
+        s = status()
+        sig = (s['level'], s['board_on_table'], s['armed'], s['real'], s['calibrating'])
+        fwd = getattr(node, '_fwd_json', None)
+        if fwd is None or sig == node._board_guard_sig:
+            return
+        node._board_guard_sig = sig
+        fwd('/twin/board_guard', {'data': json.dumps(s)})
+
+    node.board_guard_status = status
+    qos_tl = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+    node.create_subscription(String, '/wp3_live/gpu_detections', on_gpu, 5)
+    node.create_subscription(String, '/twin/motion_authority', on_authority, qos_tl)
+    node.create_timer(0.5, tick)

@@ -1,7 +1,16 @@
 // Live camera views (v7). The GUI server finds the cameras by itself and streams them as MJPEG; the twin's blocks
 // are projected into each image (server side, with the camera's calibration and TF) and drawn here as wireframes,
 // so you can see at a glance whether the twin matches the real table.
+// v8.4: WP3's YOLOE masks arrive as light 16-vertex outlines in the same overlay and are drawn translucent, by class.
 const EDGES = [[0, 1], [1, 3], [3, 2], [2, 0], [4, 5], [5, 7], [7, 6], [6, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+const MASK_COLOURS = {
+  jenga_block: '#ffb340', wooden_cube: '#d4a373', jenga_tower: '#ff9f0a', checkerboard: '#ffd60a',
+  human_hand: '#ff453a', robot_gripper: '#64d2ff', tool: '#bf5af2', box: '#30d158', unknown_obstacle: '#98989d',
+};
+const MASK_NAMES = {
+  jenga_block: 'Jenga block', wooden_cube: 'Wooden cube', jenga_tower: 'Tower', checkerboard: 'Calib board',
+  human_hand: 'Hand', robot_gripper: 'Gripper', tool: 'Tool', box: 'Box', unknown_obstacle: 'Unknown',
+};
 
 export class CameraPanel {
   constructor(root, { onLog } = {}) {
@@ -10,6 +19,7 @@ export class CameraPanel {
     this.cams = [];
     this.current = null;
     this.boxes = true;
+    this.masks = true;
     this.open = true;
     this.img = root.querySelector('#cam-img');
     this.canvas = root.querySelector('#cam-ov');
@@ -18,6 +28,7 @@ export class CameraPanel {
     this.empty = root.querySelector('#cam-empty');
     this.overlay = null;
     root.querySelector('#cam-boxes').addEventListener('click', () => this.toggleBoxes());
+    root.querySelector('#cam-masks').addEventListener('click', () => this.toggleMasks());
     root.querySelector('#cam-expand').addEventListener('click', () => this.toggleExpand());
     root.querySelector('#cam-close').addEventListener('click', () => { this.userClosed = true; this.setOpen(false); });
     document.getElementById('cam-pill').addEventListener('click', () => this.setOpen(true));
@@ -107,8 +118,14 @@ export class CameraPanel {
     this.draw();
   }
 
+  toggleMasks() {
+    this.masks = !this.masks;
+    this.root.querySelector('#cam-masks').classList.toggle('on', this.masks);
+    this.draw();
+  }
+
   async pollOverlay() {
-    if (!this.open || !this.boxes || !this.current || this.busy) return;
+    if (!this.open || !(this.boxes || this.masks) || !this.current || this.busy) return;
     this.busy = true;
     try {
       this.overlay = await (await fetch(`/overlay/${this.current}.json`, { cache: 'no-store' })).json();
@@ -129,13 +146,16 @@ export class CameraPanel {
     const o = this.overlay;
     const note = this.root.querySelector('#cam-note');
     note.textContent = this.boxes && o && o.error ? o.error : '';
-    if (!this.boxes || !o || o.error || !img.naturalWidth) return;
+    if (!o || !img.naturalWidth) return;
     // the image is letterboxed (object-fit: contain): work out where it really is
     const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
     const iw = img.naturalWidth * s, ih = img.naturalHeight * s;
     const ox = (r.width - iw) / 2, oy = (r.height - ih) / 2;
-    const k = iw / o.w;                                   // camera pixels -> screen pixels
+    const k = iw / (o.w || img.naturalWidth);             // camera pixels -> screen pixels
     const P = (p) => [ox + p[0] * k, oy + p[1] * k];
+    // masks are pure pixel outlines: they need no calibration, so draw them even when the boxes cannot be
+    if (this.masks && Array.isArray(o.masks)) drawMasks(g, o.masks, P);
+    if (!this.boxes || o.error || !Array.isArray(o.boxes)) return;
     for (const b of o.boxes) {
       const col = b.held ? '#30d158' : '#ff9f0a';
       g.strokeStyle = col;
@@ -170,6 +190,33 @@ export class CameraPanel {
       g.stroke();
     }
   }
+}
+
+function drawMasks(g, masks, P) {
+  g.save();
+  g.lineJoin = 'round';
+  g.font = '600 10.5px Inter Variable, Inter, system-ui, sans-serif';
+  for (const m of masks) {
+    if (!Array.isArray(m.pts) || m.pts.length < 3) continue;
+    const col = MASK_COLOURS[m.cls] || MASK_COLOURS.unknown_obstacle;
+    const pts = m.pts.map(P);
+    g.beginPath();
+    g.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]);
+    g.closePath();
+    g.globalAlpha = 0.18; g.fillStyle = col; g.fill();
+    g.globalAlpha = 0.9; g.strokeStyle = col; g.lineWidth = 1.4; g.setLineDash([5, 3]); g.stroke();
+    g.setLineDash([]);
+    // small class tag at the outline's lowest point, so it does not collide with the box labels above
+    const low = pts.reduce((a, p) => (p[1] > a[1] ? p : a), pts[0]);
+    const text = `${MASK_NAMES[m.cls] || m.cls} ${Math.round((m.conf || 0) * 100)}%`;
+    const w = g.measureText(text).width + 8;
+    g.globalAlpha = 0.75; g.fillStyle = '#000';
+    g.beginPath(); g.roundRect(low[0] - w / 2, low[1] + 4, w, 15, 5); g.fill();
+    g.globalAlpha = 1; g.fillStyle = col;
+    g.fillText(text, low[0] - w / 2 + 4, low[1] + 15);
+  }
+  g.restore();
 }
 
 function pretty(id) {

@@ -9,7 +9,8 @@ Serves on HTTP port 8000 (configurable via --port, bound to 127.0.0.1 by default
   /calib_frustums.json     live TF poses of wrist_link, tripod_link, third_link, jenga_table, gripper_fiducial_link
   /cameras.json            discovered ROS colour cameras
   /stream/<cam>.mjpg       shared-encode MJPEG stream (<= 15 Hz, <= 4 concurrent clients per camera)
-  /overlay/<cam>.json      projected blocks & fingertip in camera image pixels
+  /overlay/<cam>.json      projected blocks & fingertip, plus YOLOE mask outlines, in camera image pixels
+  /board_guard.json        calibration board still on the table? (advisory reminder, real arm runs)
   /health.json             live joint-state rate/age, tracking error, response & plan times
   /record/start|stop       instant session recorder (~/twin_recordings/*.jsonl + .csv)
   /recordings.json         list recorded sessions
@@ -258,8 +259,12 @@ def _finite_float(val: Any) -> float | None:
 
 
 class SceneNode(Node):
-    def __init__(self, pc_hub: WSClientHub, ros_hub: WSClientHub, *, transform_cloud_world: bool = False):
+    def __init__(self, pc_hub: WSClientHub, ros_hub: WSClientHub, *, transform_cloud_world: bool = False,
+                 launch_real: bool = False, launch_calibrating: bool = False):
         super().__init__('twin_gui_server')
+        # board guard hints from twin.sh (the hold node's /twin/motion_authority also reports `real`)
+        self.launch_real = bool(launch_real)
+        self.launch_calibrating = bool(launch_calibrating)
         self.pc_hub = pc_hub
         self.ros_hub = ros_hub
         self.transform_cloud_world = bool(transform_cloud_world)
@@ -337,7 +342,7 @@ class SceneNode(Node):
         self._fwd_json('/etee/joy', {'axes': [float(a) for a in msg.axes], 'buttons': [int(b) for b in msg.buttons]})
 
     LATCHED = ('/twin/table_calibration', '/twin/calibration_status', '/twin/record_status',
-               '/twin/gui_scene', '/twin/gui_frustums', '/twin/calib_prompt')
+               '/twin/gui_scene', '/twin/gui_frustums', '/twin/calib_prompt', '/twin/board_guard')
 
     def _fwd_json(self, topic_name: str, msg_dict: dict[str, Any]):
         text = json.dumps({'op': 'publish', 'topic': topic_name, 'msg': msg_dict})
@@ -771,6 +776,8 @@ class Handler(SimpleHTTPRequestHandler):
                 scene = dict(NODE.scene)
             tip = (NODE.twin_state or {}).get('fingertips_m')
             return self.send_json(NODE.cameras.overlay(path[len('/overlay/'):-len('.json')], scene, tip))
+        if path == '/board_guard.json':
+            return self.send_json(NODE.board_guard_status())
         if path == '/health.json':
             return self.send_json(NODE.health.snapshot())
         if path == '/record/start':
@@ -826,6 +833,10 @@ def main():
                          'network address only on a trusted network, together with --allow-origin')
     ap.add_argument('--allow-origin', action='append', default=[],
                     help='extra browser origin host allowed to open WebSockets (repeatable), e.g. 192.168.1.215')
+    ap.add_argument('--real', action='store_true',
+                    help='launched with the real arm (twin.sh --real): the calibration-board reminder becomes a warning')
+    ap.add_argument('--calibrating', action='store_true',
+                    help='launched for calibration (twin.sh --calibrate/--auto-calibrate): no board-on-table warning')
     ap.add_argument('--transform-cloud-world', action='store_true',
                     help='re-quantize jenga_table WP3C clouds into world on CPU (default keeps GPU matrix fast path)')
     args = ap.parse_args()
@@ -839,7 +850,8 @@ def main():
     mimetypes.add_type('font/woff2', '.woff2')
 
     rclpy.init()
-    NODE = SceneNode(PC_HUB, ROS_HUB, transform_cloud_world=args.transform_cloud_world)
+    NODE = SceneNode(PC_HUB, ROS_HUB, transform_cloud_world=args.transform_cloud_world,
+                     launch_real=args.real, launch_calibrating=args.calibrating)
     threading.Thread(target=rclpy.spin, args=(NODE,), daemon=True).start()
     pc_srv = _run_dedicated_ws_port(args.pc_port, PC_HUB, bind=args.bind) if args.pc_port > 0 else None
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
