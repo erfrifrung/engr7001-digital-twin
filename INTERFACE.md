@@ -28,6 +28,7 @@ Rules for `/twin/cmd_vel`:
 | --- | --- | --- |
 | `/twin/state` | `std_msgs/msg/String` (JSON, 5 Hz) | `fingertips_m` [x, y, z], `moving`, `source` (`operator`, `/twin/cmd_vel` or `none`), `direction`, `speed_m_s`, `held_object`, `armed`, `last_refusal` |
 | `/twin/object_events` | `std_msgs/msg/String` (JSON) | `{"event": "grasped" or "released", "id": ..., "xyz": [...], "yaw": ...}` |
+| `/twin/held_object` | `std_msgs/msg/String` (JSON `twin_held_object_v1`, latched, on grasp/release + 1 Hz heartbeat) | `event` (`grasped`/`released`/`heartbeat`), `held`, `id`, `wp3_track_id`, `dims_m`, `tip_xyz`, `keepout` {`centre`, `half_extents`}, `release_xyz`, `release_yaw_deg`. For WP3: skip DISPLACED/missing for the held track, ignore points in `keepout`, re-seed at `release_xyz`. Receiver helper: `ros/held_object_feedback.parse_held_object` |
 | `/joint_states` | `sensor_msgs/msg/JointState` | Arm joint angles (real or simulated) |
 
 ## Try it (simulation)
