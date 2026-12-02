@@ -16,6 +16,7 @@ DEFAULT_LIVE_PERCEPTION="wp3"   # Default live perception source: wp3 | depth | 
 #   --bind ADDR --allow-origin HOST --rosbridge --etee-bind ADDR --etee-allow-ip IP
 #   --gui-port P --pc-port P --etee-port P --rosbridge-port P --allow-wp3-bootstrap
 #   --cleanup                             = stop ONLY processes recorded by a previous twin.sh run
+#   --live camera positions: wrist_mount_tf.py (wrist on the arm) from WP3_BOARD_TF, last_camera_cal.txt or newest fit; --fixed-wrist
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROS="$HERE/ros"
@@ -35,6 +36,7 @@ SEMANTIC_WEIGHTS="${WP3_SEMANTIC_WEIGHTS:-}"
 VISUAL_PROMPTS="${WP3_VISUAL_PROMPTS:-}"
 SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
 NO_HAND_SLOWDOWN=0
+FIXED_WRIST=0
 
 die() { printf '\033[1;31m[twin] %s\033[0m\n' "$*" >&2; [ -n "${RUNLOG:-}" ] && echo "FATAL: $*" >> "$RUNLOG"; exit 1; }
 need() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
@@ -73,6 +75,7 @@ while [ $# -gt 0 ]; do
     --visual-prompts) need "$@"; VISUAL_PROMPTS="$2"; shift ;;
     --semantic-prompts) need "$@"; SEMANTIC_PROMPTS="$2"; shift ;;
     --no-hand-slowdown) NO_HAND_SLOWDOWN=1 ;;
+    --fixed-wrist) FIXED_WRIST=1 ;;
     --rviz) RVIZ=1 ;;
     --cleanup) DO_CLEANUP=1 ;;
     -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
@@ -319,6 +322,29 @@ if [ "$MODE" = sim ]; then
   timeout 60 python3 build_scene.py > "$LOGS/scene.log" 2>&1 || die "build_scene failed: see $LOGS/scene.log"
 fi
 say "scene built (baseplate, AC box, E-stop, fence)"
+
+# ---------------------------------------------------------------- 2b. live camera positions (wrist camera on the arm)
+# WP3's publish_board_tf.py puts all three cameras FIXED on the board; the wrist camera rides on the arm, so its
+# detections land in the wrong place once the arm leaves Home. wrist_mount_tf.py publishes tripod/third like WP3 and
+# hangs wrist_link under link_eef (WP3 V4 then looks it up at each image stamp).
+if [ $LIVE = 1 ] && [ -z "$REPLAY" ]; then
+  # newest camera calibration: WP3_BOARD_TF, else the one recorded in ~/twin_calibration/last_camera_cal.txt, else the
+  # newest current_board_tf.json by FILE time (folder times change when later runs write into an old folder)
+  CAM_BOARD_TF="${WP3_BOARD_TF:-}"
+  LAST_CAL="$(cat "$HOME/twin_calibration/last_camera_cal.txt" 2>/dev/null || true)"
+  [ -z "$CAM_BOARD_TF" ] && [ -n "$LAST_CAL" ] && [ -f "$LAST_CAL/current_board_tf.json" ] && CAM_BOARD_TF="$LAST_CAL/current_board_tf.json"
+  [ -z "$CAM_BOARD_TF" ] && CAM_BOARD_TF="$(ls -t "$HOME"/wp3_board_*/current_board_tf.json 2>/dev/null | head -1)"
+  if ros2 node list 2>/dev/null | grep -q '/wp3_hazem_static_board$'; then
+    die "WP3's publish_board_tf.py is running: stop it first (twin.sh now publishes the camera positions, wrist on the arm)"
+  fi
+  if [ -n "$CAM_BOARD_TF" ] && [ -f "$CAM_BOARD_TF" ]; then
+    CAM_TF_ARGS=("$CAM_BOARD_TF"); [ $FIXED_WRIST = 1 ] && CAM_TF_ARGS+=(--fixed-wrist)
+    spawn camera_tf camera_tf.log python3 "$ROS/wrist_mount_tf.py" "${CAM_TF_ARGS[@]}"
+    say "camera positions: $CAM_BOARD_TF ($([ $FIXED_WRIST = 1 ] && echo 'wrist FIXED on the board' || echo 'wrist on the arm'))"
+  else
+    warn "no current_board_tf.json (set WP3_BOARD_TF or run register_board.py): camera positions must come from elsewhere"
+  fi
+fi
 
 # ---------------------------------------------------------------- 3. WP3 live / replay (when perception uses wp3 or hybrid)
 if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] || [ -n "$REPLAY" ]; }; then

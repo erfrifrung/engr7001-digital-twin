@@ -113,7 +113,7 @@ if [ $SKIP_TESTS = 0 ]; then
   export PYTHONPATH="$HERE/ros:$HERE/gui:$WP3_V3:${PYTHONPATH:-}"
   (cd "$HERE/ros" && python3 test_offline.py && python3 test_twin_grasp.py && python3 test_wp3_offline.py)
   if python3 -m pytest --version >/dev/null 2>&1; then
-    (cd "$HERE/ros" && python3 -m pytest -q test_self_calib.py test_v6_features.py test_v6_gate_calib.py test_merged_v8_v6.py)
+    (cd "$HERE/ros" && python3 -m pytest -q test_self_calib.py test_v6_features.py test_v6_gate_calib.py test_merged_v8_v6.py test_wrist_mount.py)
   else
     warn "pytest not installed; skipped pytest suites (sudo apt install -y python3-pytest)"
   fi
