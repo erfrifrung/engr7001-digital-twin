@@ -126,6 +126,10 @@ cat <<EOM
      bash twin.sh --sim --fake-cameras
   2) Simulated arm + live RealSense cameras + ROCm/CPU WP3 V4:
      bash twin.sh --live --gpu auto
-  3) Real xArm6 (explicit consent + E-stop ready):
-     bash twin.sh --real --live --gpu auto
+  3) Optional — Enable ROCm YOLOE-26s-seg semantic classifier + hand-caution:
+     /home/engr7001/wp3-lab-staging/gpu-check/.venv/bin/pip install -U ultralytics
+     python3 ../engr7001-perception/versions/v3/scripts/prepare_yoloe_rocm.py
+     bash twin.sh --live --gpu auto --semantic-weights auto
+  4) Real xArm6 (explicit consent + E-stop ready):
+     bash twin.sh --real --live --gpu auto --semantic-weights auto
 EOM

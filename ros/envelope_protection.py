@@ -437,3 +437,46 @@ class TouchOffLease:
         if self._currently_valid(now):
             return min(float(normal_limit_n), float(self.CONTACT_FORCE_LIMIT_N))
         return float(normal_limit_n)
+
+
+def evaluate_semantic_caution(
+    det_payload: dict | None,
+    now_mono: float,
+    det_stamp_mono: float,
+    *,
+    max_age_s: float = 0.60,
+    hand_scale: float = 0.35,
+    min_conf: float = 0.40,
+    enabled: bool = True,
+) -> dict:
+    """Advisory shared-autonomy speed cap when ROCm YOLOE-26s-seg detects a human hand in workspace.
+
+    Fail-safe invariants:
+      - Never accelerates (`speed_scale` in (0, 1.0]).
+      - Decays automatically to 1.0 after `max_age_s` if perception stops publishing.
+      - Advisory speed cap only; never overrides MotionGate or envelope hard stops.
+    """
+    idle = {'active': False, 'speed_scale': 1.0, 'reason': '', 'hand_xyz_m': None, 'confidence': 0.0}
+    if not enabled or not isinstance(det_payload, dict):
+        return idle
+    if det_stamp_mono <= 0.0 or (float(now_mono) - float(det_stamp_mono)) > float(max_age_s):
+        return idle
+    intr = det_payload.get('workspace_intrusion') or {}
+    if isinstance(intr, dict) and intr.get('human_hand') and float(intr.get('confidence', 1.0)) >= min_conf:
+        return {
+            'active': True,
+            'speed_scale': float(hand_scale),
+            'reason': 'human_hand_caution',
+            'hand_xyz_m': intr.get('xyz_m'),
+            'confidence': float(intr.get('confidence', 1.0)),
+        }
+    for d in det_payload.get('detections') or ():
+        if isinstance(d, dict) and d.get('class_name') == 'human_hand' and float(d.get('confidence', 0.0)) >= min_conf:
+            return {
+                'active': True,
+                'speed_scale': float(hand_scale),
+                'reason': 'human_hand_caution',
+                'hand_xyz_m': d.get('xyz_m'),
+                'confidence': float(d.get('confidence', 0.0)),
+            }
+    return idle

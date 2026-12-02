@@ -317,3 +317,26 @@ def test_t1_t5b_4b1_offline_gui_origin_and_shared_mjpeg():
     finally:
         tm.encode_jpeg = orig_enc
         tm.to_bgr = orig_bgr
+
+
+def test_yoloe_semantic_caution_and_gripper_filter():
+    """Verify YOLOE hand-intrusion speed caution (<=0.35x, 0.6s expiry) & gripper-leak filter."""
+    payload_hand = {
+        'workspace_intrusion': {'human_hand': True, 'xyz_m': [0.08, -0.04, 0.09], 'confidence': 0.91},
+        'detections': [{'class_name': 'human_hand', 'confidence': 0.91, 'xyz_m': [0.08, -0.04, 0.09]}],
+    }
+    c_active = ep.evaluate_semantic_caution(payload_hand, now_mono=10.2, det_stamp_mono=10.0)
+    assert c_active['active'] is True and c_active['speed_scale'] == 0.35
+    # Stale (> 0.6 s) decays cleanly back to 1.0
+    c_stale = ep.evaluate_semantic_caution(payload_hand, now_mono=10.8, det_stamp_mono=10.0)
+    assert c_stale['active'] is False and c_stale['speed_scale'] == 1.0
+    # Disabled flag bypasses caution
+    c_off = ep.evaluate_semantic_caution(payload_hand, now_mono=10.1, det_stamp_mono=10.0, enabled=False)
+    assert c_off['active'] is False and c_off['speed_scale'] == 1.0
+
+    # Gripper-leak filter matches nearby robot_gripper xy, never touches distant tabletop props
+    assert dobj.is_semantic_gripper_leak(0.25, 0.02, [(0.26, 0.01)]) is True
+    assert dobj.is_semantic_gripper_leak(0.45, 0.15, [(0.26, 0.01)]) is False
+
+    twin_sh = (HERE.parent / 'twin.sh').read_text(encoding='utf-8')
+    assert '--semantic-weights' in twin_sh and '--visual-prompts' in twin_sh

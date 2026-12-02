@@ -31,6 +31,10 @@ BIND="127.0.0.1"; ORIGINS=(); ROSBRIDGE=0
 ETEE_BIND="127.0.0.1"; ETEE_ALLOW_IPS=()
 GUI_PORT=8000; PC_PORT=9091; ETEE_PORT=5005; ROSBRIDGE_PORT=9090
 ALLOW_WP3_BOOTSTRAP=0
+SEMANTIC_WEIGHTS="${WP3_SEMANTIC_WEIGHTS:-}"
+VISUAL_PROMPTS="${WP3_VISUAL_PROMPTS:-}"
+SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
+NO_HAND_SLOWDOWN=0
 
 die() { printf '\033[1;31m[twin] %s\033[0m\n' "$*" >&2; [ -n "${RUNLOG:-}" ] && echo "FATAL: $*" >> "$RUNLOG"; exit 1; }
 need() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
@@ -65,6 +69,10 @@ while [ $# -gt 0 ]; do
     --etee-port) need "$@"; ETEE_PORT="$2"; shift ;;
     --rosbridge-port) need "$@"; ROSBRIDGE_PORT="$2"; shift ;;
     --allow-wp3-bootstrap) ALLOW_WP3_BOOTSTRAP=1 ;;
+    --semantic-weights) need "$@"; SEMANTIC_WEIGHTS="$2"; shift ;;
+    --visual-prompts) need "$@"; VISUAL_PROMPTS="$2"; shift ;;
+    --semantic-prompts) need "$@"; SEMANTIC_PROMPTS="$2"; shift ;;
+    --no-hand-slowdown) NO_HAND_SLOWDOWN=1 ;;
     --rviz) RVIZ=1 ;;
     --cleanup) DO_CLEANUP=1 ;;
     -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
@@ -294,6 +302,7 @@ HOLD_ARGS=(--speed "$SPEED" --confirm-token-file "$CONFIRM_TOKEN_FILE")
 [ "$MODE" = sim ] && HOLD_ARGS+=(--sim)
 [ "$MODE" = real ] && HOLD_ARGS+=(--real)
 [ $AUTO_CALIB = 1 ] && HOLD_ARGS+=(--allow-active-calibration)
+[ $NO_HAND_SLOWDOWN = 1 ] && HOLD_ARGS+=(--no-hand-slowdown)
 if [ "$MODE" = real ]; then
   timeout 60 python3 build_scene.py > "$LOGS/scene.log" 2>&1 || die "build_scene failed: see $LOGS/scene.log"
 fi
@@ -314,6 +323,9 @@ say "scene built (baseplate, AC box, E-stop, fence)"
 # ---------------------------------------------------------------- 3. WP3 live / replay (when perception uses wp3 or hybrid)
 if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] || [ -n "$REPLAY" ]; }; then
   WP3_ARGS=(--v4 on --gpu "$GPU_MODE" --third-ns /perception/third --save-dir "$LOGS/wp3_live")
+  [ -n "$SEMANTIC_WEIGHTS" ] && WP3_ARGS+=(--semantic-weights "$SEMANTIC_WEIGHTS")
+  [ -n "$VISUAL_PROMPTS" ] && WP3_ARGS+=(--visual-prompts "$VISUAL_PROMPTS")
+  [ -n "$SEMANTIC_PROMPTS" ] && WP3_ARGS+=(--semantic-prompts "$SEMANTIC_PROMPTS")
   [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ] && \
     WP3_ARGS+=(--config "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json")
   if [ -n "$REPLAY" ]; then

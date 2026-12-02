@@ -264,6 +264,8 @@ def main() -> int:
             self.create_subscription(String, '/twin/motion_request', lambda m: self.rec_json('operator_intent', 'motion_request', m), 10)
             self.create_subscription(String, '/twin/motion_result', lambda m: self.rec_json('accepted_command', 'motion_result', m), 10)
             self.create_subscription(String, '/twin/state', self.on_state, 10)
+            self._last_hand_intr = False
+            self.create_subscription(String, '/wp3_live/gpu_detections', self.on_gpu_dets, 5)
             qos_tl = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(String, '/twin/table_calibration', self.on_calib, qos_tl)
             for cam in CAMERAS:
@@ -326,6 +328,23 @@ def main() -> int:
             w = msg.wrench
             self.rec('ft_wrench', self.stamp(msg, self.now()), {'frame_id': msg.header.frame_id,
                      'force': [w.force.x, w.force.y, w.force.z], 'torque': [w.torque.x, w.torque.y, w.torque.z]})
+
+        def on_gpu_dets(self, msg):
+            if self.ep is None:
+                return
+            try:
+                d = json.loads(msg.data)
+                intr = bool((d.get('workspace_intrusion') or {}).get('human_hand', False))
+                if intr != self._last_hand_intr:
+                    self._last_hand_intr = intr
+                    classes = sorted({str(x.get('class_name')) for x in (d.get('detections') or ()) if isinstance(x, dict)})
+                    self.rec('accepted_command', self.now(), {
+                        'kind': 'semantic_caution',
+                        'human_hand': intr,
+                        'classes': classes,
+                    })
+            except Exception:
+                pass
 
         def on_state(self, msg):
             try:

@@ -74,6 +74,7 @@ from envelope_protection import (
     TouchOffLease,
     check_ft_tare_guard,
     evaluate_envelope,
+    evaluate_semantic_caution,
     half_gap_from_drive,
     lowest_tool_z,
     tool_envelope_bounds,
@@ -364,6 +365,10 @@ class EteeHold(pp.PickPlace):
         self.create_subscription(WrenchStamped, '/xarm/uf_ft_sensor_ext_data', self.on_ft_wrench, 20)
         self.create_subscription(String, '/twin/ft_tare', self.on_ft_tare_cmd, 10)
         self.create_subscription(String, '/twin/touch_off_lease', self.on_touch_off_lease, 10)
+        self.hand_slowdown_on = not getattr(args, 'no_hand_slowdown', False)
+        self._last_gpu_dets = None
+        self._last_gpu_dets_t = 0.0
+        self.create_subscription(String, '/wp3_live/gpu_detections', self.on_gpu_detections, 5)
 
         self._scene_cache_t = 0.0
         self._scene_fixed_boxes = []
@@ -438,6 +443,15 @@ class EteeHold(pp.PickPlace):
         self.twin_events_pub.publish(String(data=json.dumps({
             'event': 'CALIB_CLEARANCE_RESTORED', 'reason': reason, 'stamp_wall': time.time(),
         })))
+
+    def on_gpu_detections(self, msg):
+        try:
+            data = json.loads(msg.data)
+            if isinstance(data, dict):
+                self._last_gpu_dets = data
+                self._last_gpu_dets_t = time.monotonic()
+        except Exception:
+            pass
 
     def on_touch_off_lease(self, msg):
         try:
@@ -1013,6 +1027,10 @@ class EteeHold(pp.PickPlace):
                 lowest_z=low_z,
             )
             self.last_env['spike_rejects'] = self.input_filter.rejects
+            sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
+            self.last_env['hand_caution'] = sem_c['active']
+            if sem_c['active']:
+                self.last_env['speed_scale'] = round(min(float(self.last_env.get('speed_scale', 1.0)), sem_c['speed_scale']), 3)
         slot_status = check_slot_alignment(tcp, tcp_yaw, self.slots)
         self.state_pub.publish(String(data=json.dumps({
             'fingertips_m': None if tcp is None else [round(float(v), 4) for v in tcp],
@@ -1928,7 +1946,10 @@ class EteeHold(pp.PickPlace):
                         held_object=self.held,
                         lowest_z=low_z,
                     )
-                    env_frac = max(0.10, frac * self.last_env.get('speed_scale', 1.0))
+                    sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
+                    self.last_env['hand_caution'] = sem_c['active']
+                    comb_scale = min(float(self.last_env.get('speed_scale', 1.0)), sem_c['speed_scale'])
+                    env_frac = max(0.10, frac * comb_scale)
                     eff_cap = self.touch_off.effective_speed_cap(self.speed, low_z, tcp_now[:2], now)
                     if eff_cap < self.speed:
                         frac = min(env_frac, eff_cap / max(self.speed, 1e-6))
@@ -2049,6 +2070,7 @@ def main():
     ap.add_argument('--max-step', type=float, default=MAX_STEP, help='metres between planned path points')
     ap.add_argument('--analog', action='store_true', help='speed follows how hard you push (3 levels)')
     ap.add_argument('--no-auto-grasp', action='store_true', help='v4: do not attach objects when the gripper closes')
+    ap.add_argument('--no-hand-slowdown', action='store_true', help='disable advisory speed cap when YOLOE detects human_hand')
     ap.add_argument('--reach', type=float, default=None, help='v4: forward limit in m (default 0.65)')
     ap.add_argument('--clearance-mm', type=float, default=None, help='v4: stop this far above the modelled table (default 1.5)')
     ap.add_argument('--no-envelope', action='store_true', help='v6: disable Airbus proximity envelope velocity scaling')

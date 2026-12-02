@@ -603,16 +603,19 @@ export class TwinScene {
     const out = [];
     const v = new THREE.Vector3();
     for (const d of this.latestDetections) {
+      if (d.class_name === 'robot_gripper') continue;
       v.set(d.xyz_m[0], d.xyz_m[1], d.xyz_m[2] + d.dims_m[2] * 0.65);
       v.applyMatrix4(this.tableMatrix);
       v.applyMatrix4(this.ros.matrixWorld);
       v.project(this.camera);
       if (v.z > 1.0 || v.z < -1.0) continue;
+      const semTag = (d.method && d.method.includes('yoloe')) ? ' · YOLOE' : '';
       out.push({
         id: d.det_id,
         label: `${d.class_name} ${(d.confidence * 100).toFixed(0)}%`,
-        sub: `${d.material} · ${Math.round(d.dims_m[0] * 1000)}×${Math.round(d.dims_m[1] * 1000)} mm`,
+        sub: `${d.material}${semTag} · ${Math.round(d.dims_m[0] * 1000)}×${Math.round(d.dims_m[1] * 1000)} mm`,
         corroborated: !!d.corroborated,
+        isHand: d.class_name === 'human_hand',
         x: (v.x * 0.5 + 0.5) * w,
         y: (-v.y * 0.5 + 0.5) * h,
       });

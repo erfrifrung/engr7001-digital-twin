@@ -263,6 +263,20 @@ def fast_frames_to_height_map(
     return hm.reshape(nx, ny), n_pts, z_table_est
 
 
+def is_semantic_gripper_leak(
+    cx_world: float,
+    cy_world: float,
+    gripper_xy_world: list[tuple[float, float]],
+    *,
+    radius_m: float = 0.065,
+) -> bool:
+    """True when an uncorroborated depth blob sits on top of a high-confidence YOLOE `robot_gripper` mask."""
+    for gx, gy in gripper_xy_world:
+        if math.hypot(float(cx_world) - float(gx), float(cy_world) - float(gy)) <= float(radius_m):
+            return True
+    return False
+
+
 def suppress_wp3_footprints(
     hm: np.ndarray,
     region: tuple[float, float, float, float],
@@ -473,10 +487,36 @@ def main():
             self.wp3_cleared = not args.clear_wp3
             self.q_now, self.dq_now, self.js_t = None, None, 0.0
             self.has_dynamic_wrist_tf = self._check_dynamic_wrist_tf()
+            self._gripper_leak_xy: list[tuple[float, float]] = []
+            self._gripper_leak_t = 0.0
+            self.create_subscription(String, '/wp3_live/gpu_detections', self._on_gpu_dets, 5)
             self.create_subscription(JointState, '/joint_states', self.on_js, 20)
             self.create_subscription(JointState, '/xarm/joint_states', self.on_js, 50)
             qos_tl = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(String, '/twin/table_calibration', self.on_table_cal, qos_tl)
+
+        def _on_gpu_dets(self, msg):
+            try:
+                payload = json.loads(msg.data)
+                dets = payload.get('detections') or []
+                g_tbl = [
+                    d['xyz_m'] for d in dets
+                    if isinstance(d, dict) and d.get('class_name') == 'robot_gripper' and float(d.get('confidence', 0.0)) >= 0.70
+                ]
+                if not g_tbl:
+                    self._gripper_leak_xy = []
+                    return
+                t = self.tf.lookup_transform(bs.FRAME, payload.get('frame_id', 'jenga_table'), Time())
+                R = tg.quat_to_matrix((t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w))
+                tr = np.array([t.transform.translation.x, t.transform.translation.y, t.transform.translation.z])
+                out_xy = []
+                for xyz in g_tbl:
+                    pw = R @ np.asarray(xyz, dtype=float) + tr
+                    out_xy.append((float(pw[0]), float(pw[1])))
+                self._gripper_leak_xy = out_xy
+                self._gripper_leak_t = time.monotonic()
+            except Exception:
+                pass
 
         @staticmethod
         def _check_dynamic_wrist_tf() -> bool:
@@ -703,8 +743,11 @@ def main():
             held = self.attached()
             scene = PlanningScene(is_diff=True)
             new = []
+            fresh_grip = self._gripper_leak_xy if (time.monotonic() - self._gripper_leak_t) < 1.0 else []
             for oid, o in shown.items():
                 if oid in held:
+                    continue
+                if fresh_grip and is_semantic_gripper_leak(o['cx'], o['cy'], fresh_grip):
                     continue
                 obj = CollisionObject(id=oid, operation=CollisionObject.ADD)
                 obj.header.frame_id = bs.FRAME

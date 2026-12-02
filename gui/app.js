@@ -222,10 +222,16 @@ function subscribeAll() {
   makeTopic('/joint_states', 'sensor_msgs/msg/JointState').subscribe((m) => {
     if (view && !replaying) view.setJoints(m.name, m.position);
   });
+  let lastHandToast = 0;
   makeTopic('/wp3_live/gpu_detections', 'std_msgs/msg/String').subscribe((m) => {
     const d = JSON.parse(m.data);
     if (view) view.setDetections(d);
-    if (d.backend) $('gpu-badge').textContent = `${d.backend} · ${d.latency_ms} ms`;
+    const semTag = (d.learned && d.learned.available) ? ' +YOLOE' : '';
+    if (d.backend) $('gpu-badge').textContent = `${d.backend}${semTag} · ${d.latency_ms} ms`;
+    if (d.workspace_intrusion && d.workspace_intrusion.human_hand && (Date.now() - lastHandToast) > 4000) {
+      lastHandToast = Date.now();
+      toast('Human hand in workspace — speed capped to 35%', 'warn');
+    }
   });
   makeTopic('/wp3_live/object_boundaries', 'std_msgs/msg/String').subscribe((m) => {
     if (view) view.setBoundaries(JSON.parse(m.data));
