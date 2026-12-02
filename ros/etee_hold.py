@@ -79,6 +79,10 @@ from envelope_protection import (
     lowest_tool_z,
     tool_envelope_bounds,
 )
+try:                                   # PR #1 (hand clearance ramp / CBF); absent on older envelope_protection
+    from envelope_protection import HandClearanceConfig
+except ImportError:                    # pragma: no cover - depends on merge order
+    HandClearanceConfig = None
 from etee_input import describe_direction, pad_command, speed_fraction
 from ft_gravity_comp import FTGravityCompensator, ToolGravityModel, predicted_gravity_shift_n
 from held_object_feedback import TOPIC as HELD_OBJECT_TOPIC, HeldObjectFeedback
@@ -91,6 +95,7 @@ STALE_S = 0.5
 PLAN_LENGTH = 0.50           # m, longest single hold; it normally ends at a limit first
 RAMP_M = 0.015               # m, eases in and out over this distance at the start and end of a path
 MIN_SPEED_FRACTION = 0.35
+HAND_HOLD_FRAC = 0.02        # ramp/cbf hand modes: below 2 % of full speed the hold stops instead of crawling
 JOINT_STEP_MAX = 0.30        # rad: the arm's measured start must match MoveIt's start state within this
 MIN_CLEARANCE = 0.0015       # m above the MODELLED table top (fingertip height); v4: was 6 mm
 _fx0, _fx1, _fy0, _fy1 = bs.fence_limits()     # fingertips stay inside the table-edge walls (see build_scene.py)
@@ -377,6 +382,17 @@ class EteeHold(pp.PickPlace):
                                             degraded_scale=float(getattr(args, 'health_caution_scale', 0.40)))
         self.last_health_c = {'active': False, 'speed_scale': 1.0, 'reason': 'no_health_topic', 'reasons': []}
         self.create_subscription(String, '/wp3_live/health', self.on_wp3_health, 5)
+        # Hand clearance ramp / CBF (envelope_protection PR #1). Default 'flat' = the legacy 0.35x cap.
+        self.hand_mode = str(getattr(args, 'hand_clearance_mode', 'flat') or 'flat')
+        if self.hand_mode != 'flat' and HandClearanceConfig is None:
+            print(f'  WARNING: --hand-clearance-mode {self.hand_mode} needs the envelope_protection hand-clearance '
+                  f'update (PR #1); using flat')
+            self.hand_mode = 'flat'
+        self.hand_cfg = None if self.hand_mode == 'flat' else HandClearanceConfig(mode=self.hand_mode, tcp_frame='world')
+        self.T_world_table = None                  # (R, t) from /twin/table_calibration: WP3 jenga_table -> world
+        self.last_hand_c = {'active': False, 'hold': False}
+        self.create_subscription(String, '/twin/table_calibration', self.on_table_calibration, QoSProfile(
+            depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
         # Tier 2: tilted-wrist tool gravity compensation on the F/T reading (OFF unless --ft-gravity-comp)
         com = getattr(args, 'tool_com_m', None) or (0.0, 0.0, 0.0)
         self.ft_grav = FTGravityCompensator(
@@ -482,9 +498,33 @@ class EteeHold(pp.PickPlace):
         if payload is not None:
             self.held_pub.publish(String(data=json.dumps(payload)))
 
-    def combined_caution_scale(self, now):
-        """min() of the YOLOE hand caution and the degraded-WP3 health caution (both advisory, never > 1.0)."""
-        sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
+    def on_table_calibration(self, msg):
+        try:
+            c = json.loads(msg.data)
+            R = tg.quat_to_matrix(tuple(float(v) for v in c['rotation_xyzw']))
+            t = np.asarray([float(v) for v in c['translation']], dtype=np.float64)
+            if np.all(np.isfinite(R)) and np.all(np.isfinite(t)) and t.shape == (3,):
+                self.T_world_table = (np.asarray(R, dtype=np.float64), t)
+        except Exception:
+            pass
+
+    def combined_caution_scale(self, now, tcp=None, move_dir=None, frac=1.0):
+        """min() of the YOLOE hand caution and the degraded-WP3 health caution (both advisory, never > 1.0).
+
+        With --hand-clearance-mode ramp|cbf the hand caution follows the TCP-to-hand distance (WP3 hand points
+        are in jenga_table; /twin/table_calibration supplies table -> world). Without a TCP or table transform
+        envelope_protection falls back to the flat cap. Straight-line holds can only be scaled, so the CBF's
+        uniform `speed_scale` is used, not its redirected velocity."""
+        kw = {}
+        if self.hand_cfg is not None:
+            kw = dict(clearance=self.hand_cfg, tcp_xyz=tcp, hand_to_tcp_frame=self.T_world_table,
+                      move_dir=move_dir, cmd_speed_frac=float(frac))
+        sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t,
+                                          enabled=self.hand_slowdown_on, **kw)
+        self.last_hand_c = sem_c
+        self.last_env['hand_hold'] = bool(sem_c.get('hold', False))
+        if sem_c.get('clearance_m') is not None:
+            self.last_env['hand_clearance_m'] = sem_c['clearance_m']
         hc = self.health_caution.evaluate(now)
         self.last_health_c = hc
         self.last_env['hand_caution'] = sem_c['active']
@@ -1079,7 +1119,7 @@ class EteeHold(pp.PickPlace):
                 lowest_z=low_z,
             )
             self.last_env['spike_rejects'] = self.input_filter.rejects
-            caution = self.combined_caution_scale(now)
+            caution = self.combined_caution_scale(now, tcp=tcp, move_dir=d, frac=frac)
             if caution < 1.0:
                 self.last_env['speed_scale'] = round(min(float(self.last_env.get('speed_scale', 1.0)), caution), 3)
         if self.held is not None:
@@ -2016,8 +2056,21 @@ class EteeHold(pp.PickPlace):
                         held_object=self.held,
                         lowest_z=low_z,
                     )
-                    comb_scale = min(float(self.last_env.get('speed_scale', 1.0)), self.combined_caution_scale(now))
-                    env_frac = max(0.10, frac * comb_scale)
+                    comb_scale = min(float(self.last_env.get('speed_scale', 1.0)),
+                                     self.combined_caution_scale(now, tcp=tcp_now, move_dir=d, frac=frac))
+                    if self.hand_cfg is None:
+                        env_frac = max(0.10, frac * comb_scale)          # legacy flat mode: unchanged
+                    else:
+                        # ramp/cbf: no 0.10 floor, it would override the hand ramp; below HAND_HOLD_FRAC = hold
+                        env_frac = frac * comb_scale
+                        if self.last_hand_c.get('hold') or env_frac < HAND_HOLD_FRAC:
+                            if self.moving():
+                                self.stop()
+                            self.last_reason = (f'hand clearance hold ({self.last_hand_c.get("clearance_m")} m)'
+                                                if self.last_hand_c.get('active') else 'speed scale ~0 (envelope)')
+                            self.publish_state(now, source, d, 0.0)
+                            continue
+                        env_frac = max(HAND_HOLD_FRAC, env_frac)
                     eff_cap = self.touch_off.effective_speed_cap(self.speed, low_z, tcp_now[:2], now)
                     if eff_cap < self.speed:
                         frac = min(env_frac, eff_cap / max(self.speed, 1e-6))
@@ -2141,6 +2194,9 @@ def main():
     ap.add_argument('--no-hand-slowdown', action='store_true', help='disable advisory speed cap when YOLOE detects human_hand')
     ap.add_argument('--reach', type=float, default=None, help='v4: forward limit in m (default 0.65)')
     ap.add_argument('--clearance-mm', type=float, default=None, help='v4: stop this far above the modelled table (default 1.5)')
+    ap.add_argument('--hand-clearance-mode', choices=('flat', 'ramp', 'cbf'), default='flat',
+                    help='hand caution: flat 0.35x (default), ramp = 35->10 cm TCP-to-hand ramp, cbf = brake only the '
+                         'approach component (needs envelope_protection PR #1 + /twin/table_calibration)')
     ap.add_argument('--no-health-caution', action='store_true',
                     help='Tier 2: disable the 0.40x advisory cap while /wp3_live/health reports degraded perception')
     ap.add_argument('--health-caution-scale', type=float, default=0.40,

@@ -15,6 +15,7 @@ DEFAULT_LIVE_PERCEPTION="wp3"   # Default live perception source: wp3 | depth | 
 #   --manual-table  --board-thickness-mm MM  --speed M_S  --rviz  --no-mock
 #   --bind ADDR --allow-origin HOST --rosbridge --etee-bind ADDR --etee-allow-ip IP
 #   --gui-port P --pc-port P --etee-port P --rosbridge-port P --allow-wp3-bootstrap
+#   --hand-clearance-mode flat|ramp|cbf   = hand caution: flat 0.35x (default) or 35->10 cm distance ramp / CBF
 #   --no-health-caution                   = no 0.40x cap while /wp3_live/health is degraded
 #   --ft-gravity-comp --tool-mass-kg KG [--tool-com-m "X Y Z"]  = tilted-wrist F/T gravity comp (supervised only)
 #   --cleanup                             = stop ONLY processes recorded by a previous twin.sh run
@@ -39,6 +40,7 @@ VISUAL_PROMPTS="${WP3_VISUAL_PROMPTS:-}"
 SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
 NO_HAND_SLOWDOWN=0
 NO_HEALTH_CAUTION=0
+HAND_MODE=flat
 FT_GRAV_COMP=0
 TOOL_MASS_KG=""
 TOOL_COM_M=""
@@ -82,6 +84,7 @@ while [ $# -gt 0 ]; do
     --semantic-prompts) need "$@"; SEMANTIC_PROMPTS="$2"; shift ;;
     --no-hand-slowdown) NO_HAND_SLOWDOWN=1 ;;
     --no-health-caution) NO_HEALTH_CAUTION=1 ;;
+    --hand-clearance-mode) need "$@"; HAND_MODE="$2"; shift ;;
     --ft-gravity-comp) FT_GRAV_COMP=1 ;;
     --tool-mass-kg) need "$@"; TOOL_MASS_KG="$2"; shift ;;
     --tool-com-m) need "$@"; TOOL_COM_M="$2"; shift ;;
@@ -317,6 +320,7 @@ HOLD_ARGS=(--speed "$SPEED" --confirm-token-file "$CONFIRM_TOKEN_FILE")
 [ $AUTO_CALIB = 1 ] && HOLD_ARGS+=(--allow-active-calibration)
 [ $NO_HAND_SLOWDOWN = 1 ] && HOLD_ARGS+=(--no-hand-slowdown)
 [ $NO_HEALTH_CAUTION = 1 ] && HOLD_ARGS+=(--no-health-caution)
+[ "$HAND_MODE" != flat ] && HOLD_ARGS+=(--hand-clearance-mode "$HAND_MODE")
 [ $FT_GRAV_COMP = 1 ] && HOLD_ARGS+=(--ft-gravity-comp)
 [ -n "$TOOL_MASS_KG" ] && HOLD_ARGS+=(--tool-mass-kg "$TOOL_MASS_KG")
 # --tool-com-m "X Y Z" (one quoted argument, metres in the F/T sensor frame)

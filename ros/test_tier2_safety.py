@@ -323,6 +323,7 @@ def _node(eh, *, gravity=False, q=(0.0, -0.5, -0.8, 0.0, 1.3, 0.0)):
     n.stop = lambda: setattr(n, 'stopped', True)
     n.last_reason = ''
     n.stopped = False
+    n.hand_cfg, n.hand_mode, n.T_world_table = None, 'flat', None
     return n
 
 
@@ -421,3 +422,61 @@ def test_cli_flags_default_off():
     sh = (HERE.parent / 'twin.sh').read_text()
     for flag in ('--ft-gravity-comp', '--tool-mass-kg', '--tool-com-m', '--no-health-caution'):
         assert flag in sh
+
+
+# ---------------------------------------------------------------- hand clearance wiring (needs PR #1)
+def _hand_node(eh, mode):
+    import envelope_protection as ep
+    n = _node(eh)
+    n.hand_slowdown_on = True
+    n.health_caution = whc.HealthCaution()
+    n.last_env = {'speed_scale': 1.0}
+    n.hand_mode = mode
+    n.hand_cfg = None if mode == 'flat' else ep.HandClearanceConfig(mode=mode, tcp_frame='world')
+    n.T_world_table = None
+    return n
+
+
+def test_table_calibration_parses_world_from_table(eh):
+    n = _hand_node(eh, 'flat')
+    msg = types.SimpleNamespace(data=json.dumps({'translation': [0.1, -0.2, 0.0], 'rotation_xyzw': [0, 0, 0, 1]}))
+    n.on_table_calibration(msg)
+    R, t = n.T_world_table
+    assert np.allclose(R, np.eye(3)) and np.allclose(t, [0.1, -0.2, 0.0])
+    n.on_table_calibration(types.SimpleNamespace(data='{"translation": [1]}'))     # malformed: keep previous
+    assert np.allclose(n.T_world_table[1], [0.1, -0.2, 0.0])
+
+
+@pytest.mark.parametrize('mode', ['ramp', 'cbf'])
+def test_hand_clearance_modes_use_tcp_and_table_transform(eh, mode):
+    import envelope_protection as ep
+    if not hasattr(ep, 'HandClearanceConfig'):
+        pytest.skip('envelope_protection hand-clearance update (PR #1) not merged yet')
+    n = _hand_node(eh, mode)
+    n.T_world_table = (np.eye(3), np.array([0.40, 0.0, 0.0]))       # jenga_table origin at world x=0.40
+    tcp = np.array([0.30, 0.0, 0.10])
+    n._last_gpu_dets_t = 10.0
+    # hand at table (-0.01, 0, 0.10) -> world (0.39, 0, 0.10): 9 cm from the TCP -> hold
+    n._last_gpu_dets = {'frame_id': 'jenga_table',
+                        'workspace_intrusion': {'human_hand': True, 'confidence': 0.9, 'xyz_m': [-0.01, 0.0, 0.10]}}
+    s = n.combined_caution_scale(10.1, tcp=tcp, move_dir=np.array([1.0, 0, 0]), frac=1.0)
+    assert s == 0.0 and n.last_hand_c['hold'] is True and n.last_env['hand_hold'] is True
+    # hand 25 cm away: between near (0.15x) and full speed
+    n._last_gpu_dets['workspace_intrusion']['xyz_m'] = [0.15, 0.0, 0.10]
+    s = n.combined_caution_scale(10.1, tcp=tcp, move_dir=np.array([1.0, 0, 0]), frac=1.0)
+    assert 0.15 < s < 1.0 and n.last_env['hand_clearance_m'] == pytest.approx(0.25, abs=1e-4)
+    if mode == 'cbf':                                                # moving AWAY from the hand: full speed
+        assert n.combined_caution_scale(10.1, tcp=tcp, move_dir=np.array([-1.0, 0, 0]), frac=1.0) == 1.0
+    # no table transform -> cannot locate the hand -> flat 0.35x fallback
+    n.T_world_table = None
+    assert n.combined_caution_scale(10.1, tcp=tcp, move_dir=np.array([1.0, 0, 0]), frac=1.0) == 0.35
+
+
+def test_flat_mode_is_legacy_behaviour(eh):
+    n = _hand_node(eh, 'flat')
+    n._last_gpu_dets = {'workspace_intrusion': {'human_hand': True, 'confidence': 0.9, 'xyz_m': [0.0, 0.0, 0.1]}}
+    n._last_gpu_dets_t = 10.0
+    assert n.combined_caution_scale(10.1, tcp=np.zeros(3), move_dir=np.array([1.0, 0, 0])) == 0.35
+    src = (HERE / 'etee_hold.py').read_text()
+    assert "env_frac = max(0.10, frac * comb_scale)          # legacy flat mode: unchanged" in src
+    assert "choices=('flat', 'ramp', 'cbf'), default='flat'" in src
