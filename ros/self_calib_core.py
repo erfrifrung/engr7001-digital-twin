@@ -689,10 +689,15 @@ def solve_with_validation(
         # had to move from (rms ties are broken by the rotation the refinement needed)
         moved_deg = se3_error(T_init, r['T_flange_tag'])[1] if 'failed' not in r else 1e9
         fit = r['rms_mm'] if math.isfinite(r['rms_mm']) else 1e9
-        key = (-len(r.get('inlier_indices', [])), round(fit, 1), moved_deg)
+        # A hypothesis whose refinement turned > 45 deg away from its own start converged onto a NEIGHBOURING
+        # hypothesis: it is not the mount the data supports, even when it kept one more inlier (audit E8: with the
+        # correct start dropping one good sample, the 90-deg start won on inlier count and tag_mount_deg was wrong).
+        # Then a plausible fit (<= 1.5 mm, the calib_store limit) before inlier count: a wrong start can keep every
+        # sample 'inlier' at metres of RMS because the MAD cap scales with its own residuals.
+        key = (moved_deg > 45.0, fit > 1.5, -len(r.get('inlier_indices', [])), round(fit, 1), moved_deg)
         if best is None or key < best[0]:
             best = (key, deg, T_init, r)
-    (_, _, moved), mount_deg, T_flange_tag_init, res = best
+    (_, _, _, _, moved), mount_deg, T_flange_tag_init, res = best
     res['tag_mount_deg'] = mount_deg
     res['tag_mount_refine_deg'] = moved
     inl = list(res.get('inlier_indices', []))
