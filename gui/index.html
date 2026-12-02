@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xArm Digital Twin</title>
+<link rel="stylesheet" href="vendor/fonts/inter.css">
+<link rel="stylesheet" href="style.css?v=16">
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/three/build/three.module.js",
+    "three/examples/jsm/": "./vendor/three/examples/jsm/",
+    "urdf-loader": "./vendor/urdf-loader/src/URDFLoader.js"
+} }
+</script>
+<script src="vendor/roslib/roslib.min.js"></script>
+</head>
+<body class="splash-on">
+<div id="splash" class="splash">
+  <div class="splash-top">
+    <p class="splash-kicker">ENGR7001 · Project 7 · Shared Autonomy v8.2</p>
+    <h1 class="splash-title">xArm Digital Twin.</h1>
+    <p class="splash-sub">The robot, mirrored live — offline 3-camera perception, safety envelope &amp; F/T guard.</p>
+  </div>
+  <div class="splash-stage" aria-hidden="true"><div class="splash-glow"></div></div>
+  <div class="splash-bottom">
+    <div class="splash-modes" id="splash-modes">
+      <button class="mode-card" data-start="etee">
+        <svg class="ico" viewBox="0 0 48 48" aria-hidden="true"><rect x="17" y="5" width="14" height="38" rx="7"/><circle cx="24" cy="13" r="3.2"/><path d="M17 22h14M17 28h14M17 34h14"/></svg>
+        <span class="mc-text"><span>Etee controllers</span><small>Trackpads, tilt and grip</small></span><em>Start</em></button>
+      <button class="mode-card" data-start="keyboard">
+        <svg class="ico" viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="13" width="38" height="22" rx="4"/><path d="M11 20h2M17 20h2M23 20h2M29 20h2M35 20h2M11 26h2M35 26h2M17 29h14"/></svg>
+        <span class="mc-text"><span>Keyboard</span><small>Hold a key to move</small></span><em>Start</em></button>
+    </div>
+    <ul class="boot" id="boot">
+      <li data-check="ros"><i></i><span>ROS link</span><em>waiting</em></li>
+      <li data-check="twin"><i></i><span>Twin node</span><em>waiting</em></li>
+      <li data-check="scene"><i></i><span>Scene</span><em>waiting</em></li>
+      <li data-check="model"><i></i><span>Robot model</span><em>waiting</em></li>
+    </ul>
+    <p class="splash-foot" id="splash-foot">Starting up…</p>
+  </div>
+</div>
+
+<header class="topbar">
+  <div class="brand" id="brand" title="Back to the title screen">xArm <b>Digital Twin</b></div>
+  <nav class="modes" role="tablist" aria-label="Control mode">
+    <button class="mode active" data-mode="keyboard" role="tab">Keyboard</button>
+    <button class="mode" data-mode="etee" role="tab">Etee controllers</button>
+  </nav>
+  <div class="tools">
+    <button id="btn-layers" class="tool" title="Perception &amp; Autonomy Layers (L)">Layers</button>
+    <button id="rec" class="tool rec" title="Record session for instant GUI replay (twin_media)"><i></i><span>Rec</span></button>
+    <button id="replay-open" class="tool icon" title="Replay a recorded session"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/><path d="M10 9l5 3-5 3z" class="fill"/></svg></button>
+    <button id="health-open" class="tool icon" title="System health: response time, tracking error, data rate"><svg viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg></button>
+    <button id="sound" class="tool icon" title="Sound cues on / off"><svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="wave" d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/><path class="mute" d="M16 9l5 6M21 9l-5 6"/></svg></button>
+    <button id="vr" class="tool vr" disabled title="Checking for a VR headset…">VR</button>
+  </div>
+  <div class="pills">
+    <span class="pill" id="pill-fps"><i></i><span>-- FPS</span></span>
+    <span class="pill" id="pill-pc"><i></i><span>PC 0 Hz</span></span>
+    <span class="pill" id="pill-calib"><i></i><span>Calib --</span></span>
+    <span class="pill" id="pill-ft"><i></i><span>F/T -- N</span></span>
+    <span class="pill" id="pill-ros"><i></i>ROS</span>
+    <span class="pill" id="pill-twin"><i></i>Twin</span>
+    <span class="pill" id="pill-scene"><i></i>Scene</span>
+    <span class="pill" id="pill-input"><i></i><span>Input</span></span>
+  </div>
+</header>
+
+<main>
+  <div id="view"><div id="view-msg">Loading the 3D view…</div></div>
+  <div id="labels-overlay" class="labels-overlay"></div>
+
+  <!-- LEFT: controls for the selected mode -->
+  <section class="card left" id="panel-keyboard">
+    <h3>Keyboard control</h3>
+    <p class="hint">Click the 3D view, then <b>hold</b> a key. Let go to stop.</p>
+    <div class="seg" id="ktabs" role="tablist">
+      <button data-tab="move" class="on">Move</button><button data-tab="angle">Angle</button><button data-tab="joint">Joint</button>
+    </div>
+    <div class="ktab" data-tab="move">
+    <div class="keys">
+      <div class="keyrow">
+        <span class="gap"></span>
+        <button class="key" data-key="w"><b>W</b><small>Forward</small></button>
+        <span class="gap"></span>
+        <span class="gap small"></span>
+        <button class="key" data-key="r"><b>R</b><small>Up</small></button>
+      </div>
+      <div class="keyrow">
+        <button class="key" data-key="a"><b>A</b><small>Left</small></button>
+        <button class="key" data-key="s"><b>S</b><small>Back</small></button>
+        <button class="key" data-key="d"><b>D</b><small>Right</small></button>
+        <span class="gap small"></span>
+        <button class="key" data-key="f"><b>F</b><small>Down</small></button>
+      </div>
+      <div class="keyrow grip">
+        <button class="key wide" data-key="c"><b>C</b><small>Close gripper</small></button>
+        <button class="key wide" data-key="o"><b>O</b><small>Open gripper</small></button>
+      </div>
+    </div>
+    </div>
+    <div class="ktab hidden" data-tab="angle">
+    <div class="keys fine-keys">
+      <div class="keyrow">
+        <button class="key" data-key="q"><b>Q</b><small>Twist ⟲</small></button>
+        <button class="key" data-key="i"><b>I</b><small>Tilt fwd</small></button>
+        <button class="key" data-key="e"><b>E</b><small>Twist ⟳</small></button>
+        <span class="gap small"></span>
+        <button class="key" data-key="u"><b>U</b><small>Straight</small></button>
+      </div>
+      <div class="keyrow">
+        <button class="key" data-key="j"><b>J</b><small>Tilt left</small></button>
+        <button class="key" data-key="k"><b>K</b><small>Tilt back</small></button>
+        <button class="key" data-key="l"><b>L</b><small>Tilt right</small></button>
+      </div>
+    </div>
+      <p class="tabnote">Turns the gripper about the fingertip. Tilt now <b id="tilt-deg">–</b>°</p>
+    </div>
+    <div class="ktab hidden" data-tab="joint">
+    <div class="jointsel" id="jointsel">
+      <button data-joint="1" class="on">J1</button><button data-joint="2">J2</button><button data-joint="3">J3</button>
+      <button data-joint="4">J4</button><button data-joint="5">J5</button><button data-joint="6">J6</button>
+    </div>
+    <div class="keys fine-keys">
+      <div class="keyrow">
+        <button class="key wide" data-key="z"><b>Z</b><small>Joint −</small></button>
+        <button class="key wide" data-key="x"><b>X</b><small>Joint +</small></button>
+      </div>
+    </div>
+      <p class="tabnote">Pick a joint (or <kbd>N</kbd>), hold Z / X. J6 spins the wrist.</p>
+    </div>
+    <label class="slider">Speed <output id="speed-out">10</output> mm/s
+      <input id="speed" type="range" min="1" max="10" step="1" value="10">
+      <span class="range-ends"><span>1</span><span>max <b id="speed-cap">10</b></span></span>
+    </label>
+    <div class="shortcuts">
+      <span><kbd>1</kbd>–<kbd>5</kbd> speed · <kbd>L</kbd> layers</span>
+      <span id="precise"><kbd>Shift</kbd> fine (20 %)</span>
+      <span><kbd>Space</kbd> stop</span>
+    </div>
+  </section>
+
+  <section class="card left hidden" id="panel-etee">
+    <h3>Etee controllers</h3>
+    <p class="hint" id="etee-hint">Waiting for the controllers…</p>
+    <div class="motion">
+      <div id="etee-motion"></div>
+      <div class="motion-bar"><span id="motion-mode"><i></i>No motion data</span>
+        <button id="recentre" title="Hold both controllers upright and press: this pose becomes upright on screen">Recentre</button></div>
+    </div>
+    <div class="etees">
+      <figure class="etee" id="etee-left">
+        <svg viewBox="0 0 120 220" aria-label="Left Etee controller">
+          <rect class="body" x="20" y="10" width="80" height="200" rx="40"/>
+          <rect class="squeeze" x="28" y="120" width="64" height="80" rx="18"/>
+          <circle class="pad" cx="60" cy="60" r="34"/>
+          <line class="axis" x1="60" y1="30" x2="60" y2="90"/><line class="axis" x1="30" y1="60" x2="90" y2="60"/>
+          <circle class="thumb" cx="60" cy="60" r="8"/>
+          <text x="60" y="168" class="sq-label">OPEN</text>
+        </svg>
+        <figcaption><b>Left</b><span>pad: forward / back / left / right<br>press pad: open gripper</span></figcaption>
+      </figure>
+      <figure class="etee" id="etee-right">
+        <svg viewBox="0 0 120 220" aria-label="Right Etee controller">
+          <rect class="body" x="20" y="10" width="80" height="200" rx="40"/>
+          <rect class="squeeze" x="28" y="120" width="64" height="80" rx="18"/>
+          <circle class="pad" cx="60" cy="60" r="34"/>
+          <line class="axis" x1="60" y1="30" x2="60" y2="90"/>
+          <circle class="thumb" cx="60" cy="60" r="8"/>
+          <text x="60" y="168" class="sq-label">CLOSE</text>
+        </svg>
+        <figcaption><b>Right</b><span>pad: up / down<br>press pad: close gripper</span></figcaption>
+      </figure>
+    </div>
+    <div class="etee-cmd">Command: <b id="etee-cmd">nothing</b></div>
+    <p class="fine">In this mode the controllers drive the arm through etee_bridge; the GUI only shows them.
+      Tilt steering (--tilt) shows on the same pads.</p>
+  </section>
+
+  <!-- Collapsible Perception & Autonomy Layers Drawer (v6.1) -->
+  <section class="card left layers-card hidden" id="panel-layers">
+    <div class="drawer-head">
+      <h3>Perception &amp; Autonomy</h3>
+      <span class="badge" id="gpu-badge">CPU</span>
+    </div>
+    <div class="layer-list">
+      <label class="layer-row"><span>1 · VR 3-Cam Environment</span><input type="checkbox" data-layer="1" checked></label>
+      <div class="subcontrols" id="sub-env">
+        <div class="seg" id="env-mode-seg">
+          <button data-envmode="off">Off</button>
+          <button class="active" data-envmode="splats">Splats</button>
+          <button data-envmode="mesh">Mesh</button>
+        </div>
+        <div class="sliders2">
+          <label>Size <input id="pt-size" type="range" min="1.5" max="9" step="0.5" value="3.6"></label>
+          <label>Opacity <input id="pt-alpha" type="range" min="0.2" max="1" step="0.05" value="0.92"></label>
+        </div>
+        <div class="cam-presets">
+          <select id="cam-preset">
+            <option value="free">Free Orbit</option>
+            <option value="vr_pov">Operator VR POV</option>
+            <option value="wrist">Snap: Wrist Cam</option>
+            <option value="tripod">Snap: Tripod Cam</option>
+            <option value="third">Snap: Front Cam</option>
+          </select>
+          <button id="btn-stereo" class="mini-btn" title="Side-by-side stereo split">Stereo</button>
+        </div>
+      </div>
+
+      <label class="layer-row"><span>2 · GPU Detection Labels</span><input type="checkbox" data-layer="2" checked></label>
+      <label class="layer-row"><span>3 · Boundaries &amp; OBBs</span><input type="checkbox" data-layer="3" checked></label>
+      <label class="layer-row"><span>4 · MoveIt Scene &amp; Fence</span><input type="checkbox" data-layer="4" checked></label>
+      <label class="layer-row"><span>5 · Calib &amp; Camera Frustums</span><input type="checkbox" data-layer="5" checked></label>
+      <div class="subcontrols row-btns">
+        <button id="btn-calib-cap" class="mini-btn">Capture</button>
+        <button id="btn-calib-solve" class="mini-btn">Solve</button>
+        <button id="btn-calib-auto" class="mini-btn accent">Active calib</button>
+        <span class="mini-stat" id="calib-stat">0 samples · epoch –</span>
+      </div>
+
+      <label class="layer-row"><span>6 · F/T Force Vector &amp; Guard</span><input type="checkbox" data-layer="6" checked></label>
+      <div class="subcontrols row-btns">
+        <button id="btn-ft-tare" class="mini-btn" title="5-check guarded static F/T zero">Zero F/T</button>
+      </div>
+      <label class="layer-row"><span>7 · Airbus Envelope Protection</span><input type="checkbox" data-layer="7" checked></label>
+      <label class="layer-row"><span>8 · Target Slots &amp; Ghost Path</span><input type="checkbox" data-layer="8" checked></label>
+      <div class="subcontrols row-btns">
+        <button id="btn-ghost-home" class="mini-btn">Preview Home</button>
+        <button id="btn-ghost-slot" class="mini-btn">Preview Slot A</button>
+        <button id="btn-ghost-exec" class="mini-btn good" disabled>Execute</button>
+      </div>
+      <label class="layer-row"><span>9 · Predictive Ghost (1.5 s intent)</span><input type="checkbox" data-layer="9" checked></label>
+      <div class="subcontrols row-btns">
+        <button id="btn-record" class="mini-btn" title="WP6 multi-modal episode dataset capture (demo_recorder)">● WP6 Episode</button>
+        <span class="mini-stat" id="rec-stat">not recording</span>
+      </div>
+      <div class="subcontrols"><span class="mini-stat" id="gate-stat">gate: –</span></div>
+    </div>
+  </section>
+
+  <!-- RIGHT: what the twin is doing -->
+  <section class="card right">
+    <h3>Twin status</h3>
+    <div class="state-banner" id="banner">Not connected</div>
+    <div class="grid3">
+      <div class="metric"><span>X fwd</span><b id="m-x">–</b><i>mm</i></div>
+      <div class="metric"><span>Y left</span><b id="m-y">–</b><i>mm</i></div>
+      <div class="metric"><span>Z up</span><b id="m-z">–</b><i>mm</i></div>
+    </div>
+    <div class="height">
+      <span>Fingertips above the table</span><b id="m-h">–</b>
+      <div class="bar"><div id="m-hbar"></div></div>
+    </div>
+    <div class="height">
+      <span>Airbus envelope clearance</span><b id="m-env">–</b>
+      <div class="bar"><div id="m-envbar"></div></div>
+    </div>
+    <dl class="facts">
+      <dt>Speed</dt><dd id="m-speed">–</dd>
+      <dt>Control</dt><dd id="m-source">–</dd>
+      <dt>Holding</dt><dd id="m-held">nothing</dd>
+      <dt>F/T Wrench</dt><dd id="m-ft">–</dd>
+      <dt>Slot Align</dt><dd id="m-slot">–</dd>
+      <dt>Last limit</dt><dd id="m-refusal">–</dd>
+    </dl>
+    <h4>Events</h4>
+    <ol class="log" id="log"></ol>
+  </section>
+
+  <div class="dock">
+    <button id="home" class="home" title="Gated Go Home via MotionGate (H). Any key, pad push or STOP cancels it.">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 9.5V20h13V9.5"/></svg>Home</button>
+    <button id="stop" class="stop" title="Stops the twin's commands. The red E-stop on the arm is still the real emergency stop.">■ STOP</button>
+  </div>
+  <nav class="viewbar" id="viewbar" aria-label="View">
+    <button data-view="default" class="on" title="Default view (V). Drag to orbit, right-drag to pan, scroll to zoom">3D</button>
+    <button data-view="top" title="From above (T)">Top</button>
+    <button data-view="side" title="From the side (B)">Side</button>
+    <button data-view="front" title="From the front (M)">Front</button>
+    <button data-view="gripper" title="Close up on the gripper (G)">Close</button>
+    <span></span>
+    <button id="pip-toggle" title="Gripper's-eye view of the twin (Y)">Grip cam</button>
+    <button id="box-toggle" class="on" title="Show the workspace limits">Limits</button>
+  </nav>
+  <div class="pip-frame hidden" id="pip-frame"><span>Gripper's eye · twin</span></div>
+  <div class="align-hud hidden" id="align-hud"></div>
+  <section class="health hidden" id="health">
+    <header><b>System health</b><span>live, last 60 s</span><button id="health-close">✕</button></header>
+    <div class="hrow"><div><span>Joint states</span><b id="h-js">–</b><i>Hz</i></div><canvas id="hc-js"></canvas></div>
+    <div class="hrow"><div><span>Response (input → motion)</span><b id="h-resp">–</b><i>ms</i></div><canvas id="hc-resp"></canvas></div>
+    <div class="hrow"><div><span>Tracking error at fingertip</span><b id="h-track">–</b><i>mm</i></div><canvas id="hc-track"></canvas></div>
+    <div class="hrow"><div><span>Twin status age</span><b id="h-age">–</b><i>ms</i></div><canvas id="hc-age"></canvas></div>
+    <p class="fine">Tracking error comes from the arm controller (where it should be vs where it is).</p>
+  </section>
+  <section class="replay hidden" id="replay">
+    <header><b>Replay</b><span id="rp-name">choose a recording</span><button id="replay-close" title="Back to live">Back to live</button></header>
+    <ol class="rp-list" id="rp-list"></ol>
+    <div class="rp-bar">
+      <button id="rp-play" title="Play / pause (space while replaying)">▶</button>
+      <input id="rp-seek" type="range" min="0" max="1000" value="0">
+      <span id="rp-time">0:00 / 0:00</span>
+      <select id="rp-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+    </div>
+  </section>
+  <div class="replay-badge hidden" id="replay-badge">REPLAY · the arm is not moved</div>
+  <section class="cams" id="cams">
+    <header>
+      <b>Cameras</b><span id="cam-label"></span>
+      <button id="cam-boxes" class="on" title="Draw the twin's blocks on the video">Boxes</button>
+      <button id="cam-expand" title="Bigger / smaller">⤢</button>
+      <button id="cam-close" title="Hide the cameras">✕</button>
+    </header>
+    <div class="cam-main"><img id="cam-img" alt=""><canvas id="cam-ov"></canvas><span class="cam-note" id="cam-note"></span>
+      <div class="cam-empty" id="cam-empty">No cameras found yet.<br>At the lab they appear here by themselves.<br>
+        To try it now: <code>bash twin.sh --fake-cameras</code></div></div>
+    <div class="cam-thumbs" id="cam-thumbs"></div>
+  </section>
+  <button class="cam-pill hidden" id="cam-pill">Cameras</button>
+  <div class="calib hidden" id="calib" role="dialog" aria-live="polite">
+    <p class="calib-kicker">Calibration</p>
+    <h2 id="calib-title"></h2>
+    <p id="calib-text"></p>
+    <div class="calib-tip" id="calib-tip"></div>
+    <button id="calib-btn">Continue</button>
+  </div>
+  <div class="toasts" id="toasts"></div>
+</main>
+
+<script type="module" src="app.js?v=16"></script>
+</body>
+</html>

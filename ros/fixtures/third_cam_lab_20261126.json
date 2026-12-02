@@ -1,0 +1,17 @@
+{
+  "source": "WP3_V3.1_amd_diag_20261126/board_check_live/current_board_tf.json, diagnostics.third.board_from_optical (heldout reprojection 0.177 px RMS)",
+  "note": "Lab third-camera optical pose in jenga_table, used ONLY as a realistic synthetic-test geometry. Per third.jpg / wrist.jpg, the table checkerboard frame is rotated 180 deg in yaw relative to world (third cam sits in front of the table at world ~(+0.821, -0.077, +0.607) looking back toward the robot base).",
+  "T_table_cam3": [
+    [0.010647509104013794, -0.7412311532730966, 0.6711654102881908, -0.5209216998786688],
+    [-0.9970360173552762, 0.04327606580101823, 0.063611022827143, 0.07664800170120584],
+    [-0.07619587027004343, -0.6698533866050251, -0.7385733746944643, 0.6147367484029076],
+    [0.0, 0.0, 0.0, 1.0]
+  ],
+  "T_world_table_nominal": [
+    [-1.0, 0.0, 0.0, 0.30],
+    [0.0, -1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, -0.008],
+    [0.0, 0.0, 0.0, 1.0]
+  ],
+  "K_color_1280x720_nominal": [[912.0, 0.0, 640.0], [0.0, 912.0, 360.0], [0.0, 0.0, 1.0]]
+}

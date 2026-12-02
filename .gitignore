@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+*.log
+*.bag
+*.db3
+*.pt
+*.pth
+*.onnx
+confirm.token
+twin_logs/
+recordings/
+.DS_Store
