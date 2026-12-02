@@ -326,3 +326,51 @@ def test_property_ramp_mode_never_faster_closer():
         s1 = ep.evaluate_semantic_caution(_payload(hand), 1.0, 0.9, clearance=cfg, tcp_xyz=hand + u * d1)['speed_scale']
         s2 = ep.evaluate_semantic_caution(_payload(hand), 1.0, 0.9, clearance=cfg, tcp_xyz=hand + u * d2)['speed_scale']
         assert s1 <= s2 + 1e-4
+
+
+# ---------------------------------------------------------------- audit E5: never full speed inside an obstacle
+
+def test_envelope_never_full_speed_inside_an_obstacle():
+    cfg = ep.EnvelopeConfig()
+    block = [('b', (0.075, 0.025, 0.015), (0.35, 0.0, 0.0))]
+    seen_inside = 0
+    for depth_mm in range(0, 41):
+        p = (0.35, 0.0, 0.0075 + cfg.shell_margin_m - depth_mm / 1000)
+        r = ep.evaluate_envelope(p, (0, 0, -1), cfg, dynamic_obstacles=block)
+        if r['min_clearance_mm'] < 0:
+            seen_inside += 1
+            assert r['speed_scale'] <= cfg.min_scale + 1e-9, (depth_mm, r)
+    assert seen_inside > 20
+
+
+def test_envelope_inside_still_allows_backing_out_along_push_normal():
+    cfg = ep.EnvelopeConfig()
+    block = [('b', (0.075, 0.025, 0.015), (0.35, 0.0, 0.0))]
+    p = (0.35, 0.0, 0.0)  # centre: shallowest face is the top (half 0.0075 + 0.015 margin)
+    out_dir = ep.envelope_barriers(p, cfg, dynamic_obstacles=block)[-1][1]
+    assert ep.evaluate_envelope(p, out_dir, cfg, dynamic_obstacles=block)['speed_scale'] == 1.0
+    assert np.allclose(out_dir, (0, 0, 1))
+    for d in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, -1)):
+        assert ep.evaluate_envelope(p, d, cfg, dynamic_obstacles=block)['speed_scale'] <= cfg.min_scale + 1e-9
+
+
+def test_cbf_inside_obstacle_caps_non_exit_components():
+    cfg = ep.EnvelopeConfig()
+    block = [('b', (0.075, 0.025, 0.015), (0.35, 0.0, 0.0))]
+    p = (0.35, 0.0, -0.005)
+    bars = ep.envelope_cbf_barriers(ep.envelope_barriers(p, cfg, dynamic_obstacles=block), cfg)
+    n_exit = [b for b in bars if b[2] == 'b'][0][1]
+    out, _ = ep.cbf_project_velocity([0.0, 0.0, -1.0] if abs(n_exit[2]) < 0.5 else [1.0, 0.0, 0.0], bars)
+    assert np.linalg.norm(out) <= cfg.min_scale + 1e-7
+    exit_v, _ = ep.cbf_project_velocity(n_exit, bars)
+    assert np.allclose(exit_v, n_exit)
+
+
+def test_inside_block_below_centre_exit_is_up_not_down():
+    cfg = ep.EnvelopeConfig()
+    block = [('b', (0.075, 0.025, 0.015), (0.35, 0.0, 0.0))]
+    p = (0.35, 0.0, -0.01)
+    d, n, name = ep.envelope_barriers(p, cfg, dynamic_obstacles=block)[-1]
+    assert name == 'b' and np.allclose(n, (0, 0, 1)) and d == pytest.approx(-(0.0225 + 0.01))
+    assert ep.evaluate_envelope(p, (0, 0, -1), cfg, dynamic_obstacles=block)['speed_scale'] <= cfg.min_scale
+    assert ep.evaluate_envelope(p, (0, 0, 1), cfg, dynamic_obstacles=block)['speed_scale'] == 1.0

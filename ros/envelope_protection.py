@@ -121,7 +121,7 @@ def envelope_barriers(
     for oid, dims, ctr in fixed_obstacles:
         if oid in ('table', 'base_plate', 'safety_floor', 'jenga_block') or oid.startswith('fence'):
             continue
-        d, grad = _box_signed_dist_and_grad(p, np.asarray(ctr, float), np.asarray(dims, float) * 0.5 + cfg.shell_margin_m)
+        d, grad = _box_clearance_no_floor_exit(p, np.asarray(ctr, float), np.asarray(dims, float) * 0.5 + cfg.shell_margin_m)
         candidates.append((d, grad, oid))
 
     for oid, dims, ctr in dynamic_obstacles:
@@ -132,10 +132,24 @@ def envelope_barriers(
         # When gripper is open directly over a graspable block, allow vertical descent into the pocket
         if gripper_open and abs(p[0] - c_arr[0]) <= h_arr[0] + 0.015 and abs(p[1] - c_arr[1]) <= h_arr[1] + 0.015:
             continue
-        d, grad = _box_signed_dist_and_grad(p, c_arr, h_arr + cfg.shell_margin_m)
+        d, grad = _box_clearance_no_floor_exit(p, c_arr, h_arr + cfg.shell_margin_m)
         candidates.append((d, grad, oid))
 
     return candidates
+
+
+def _box_clearance_no_floor_exit(pt: np.ndarray, centre: np.ndarray, half_ext: np.ndarray) -> tuple[float, np.ndarray]:
+    """Like _box_signed_dist_and_grad, but inside a box the bottom face is never offered as the way out.
+
+    Scene boxes (blocks, towers, fixtures) rest on the table or on each other, so a TCP that is inside one
+    and below its centre cannot leave downward; pushing it down would also read 'moving down = backing out'
+    and allow full speed (audit E5). In that case the exit is the top face instead.
+    """
+    d, grad = _box_signed_dist_and_grad(pt, centre, half_ext)
+    if d < 0.0 and grad[2] < 0.0:
+        d = -float(half_ext[2] - (pt[2] - centre[2]))
+        grad = np.array([0.0, 0.0, 1.0])
+    return d, grad
 
 
 def evaluate_envelope(
@@ -167,7 +181,12 @@ def evaluate_envelope(
         if un > 1e-9:
             u = u / un
             inward = float(-np.dot(u, n_out))
-            if inward > 0.05:
+            if d_min < 0.0 and inward > -0.05:
+                # Already inside an obstacle / past a boundary. Deeper than the shallowest face the push normal
+                # turns sideways, so `inward` alone would read 0 and allow full speed (audit E5). Anything
+                # that is not clearly backing out along the push normal is held at min_scale.
+                scale = cfg.min_scale
+            elif inward > 0.05:
                 t = max(0.0, min(1.0, d_min / max(cfg.slow_zone_m, 1e-6)))
                 raw = cfg.min_scale + (1.0 - cfg.min_scale) * math.sqrt(t)
                 scale = (1.0 - inward) + inward * raw
@@ -638,7 +657,14 @@ def envelope_cbf_barriers(
         else:
             t = max(0.0, min(1.0, float(d) / zone))
             a = cfg.min_scale + (1.0 - cfg.min_scale) * math.sqrt(t)
-        out.append((float(d), np.asarray(n, dtype=np.float64), name, float(a)))
+        nn = np.asarray(n, dtype=np.float64)
+        out.append((float(d), nn, name, float(a)))
+        if cfg.enabled and d < 0.0:
+            # Inside: cap the speed along every axis direction except the exit normal at min_scale, so
+            # tangential motion cannot run at full speed deeper inside a block (audit E5).
+            for w in np.vstack((np.eye(3), -np.eye(3))):
+                if float(np.dot(w, nn)) < 0.95:
+                    out.append((float(d), -w, f'{name}:inside', float(cfg.min_scale)))
     return out
 
 
