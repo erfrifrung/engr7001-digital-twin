@@ -91,9 +91,8 @@ def _box_signed_dist_and_grad(pt: np.ndarray, centre: np.ndarray, half_ext: np.n
     return float(q[idx]), grad
 
 
-def evaluate_envelope(
+def envelope_barriers(
     tcp_xyz: Sequence[float],
-    move_dir: Sequence[float] | None,
     cfg: EnvelopeConfig,
     *,
     fixed_obstacles: Sequence[tuple[str, tuple[float, float, float], tuple[float, float, float]]] = (),
@@ -101,8 +100,12 @@ def evaluate_envelope(
     held_object: str | None = None,
     gripper_open: bool = False,
     lowest_z: float | None = None,
-) -> dict[str, Any]:
-    """Evaluate minimum signed clearance, nearest boundary, and Airbus velocity scaling factor."""
+) -> list[tuple[float, np.ndarray, str]]:
+    """Return every envelope boundary as (signed_clearance_m, outward_unit_normal, name).
+
+    This is the candidate list `evaluate_envelope` takes the minimum of; it is exposed so the
+    directional barrier projection (`cbf_project_velocity`) can brake against all of them at once.
+    """
     p = np.asarray(tcp_xyz, dtype=np.float64)
     z_floor_val = float(p[2]) if lowest_z is None else float(lowest_z)
     xmin, xmax, ymin, ymax = cfg.limits_xy
@@ -132,6 +135,30 @@ def evaluate_envelope(
         d, grad = _box_signed_dist_and_grad(p, c_arr, h_arr + cfg.shell_margin_m)
         candidates.append((d, grad, oid))
 
+    return candidates
+
+
+def evaluate_envelope(
+    tcp_xyz: Sequence[float],
+    move_dir: Sequence[float] | None,
+    cfg: EnvelopeConfig,
+    *,
+    fixed_obstacles: Sequence[tuple[str, tuple[float, float, float], tuple[float, float, float]]] = (),
+    dynamic_obstacles: Sequence[tuple[str, tuple[float, float, float], tuple[float, float, float]]] = (),
+    held_object: str | None = None,
+    gripper_open: bool = False,
+    lowest_z: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate minimum signed clearance, nearest boundary, and Airbus velocity scaling factor."""
+    p = np.asarray(tcp_xyz, dtype=np.float64)
+    candidates = envelope_barriers(
+        p, cfg,
+        fixed_obstacles=fixed_obstacles,
+        dynamic_obstacles=dynamic_obstacles,
+        held_object=held_object,
+        gripper_open=gripper_open,
+        lowest_z=lowest_z,
+    )
     d_min, n_out, nearest = min(candidates, key=lambda c: c[0])
     scale = 1.0
     if cfg.enabled and move_dir is not None and d_min < cfg.slow_zone_m:
@@ -439,6 +466,303 @@ class TouchOffLease:
         return float(normal_limit_n)
 
 
+# ---------------------------------------------------------------------------
+# Hand clearance braking (YOLOE `human_hand` -> TCP distance) and directional
+# control-barrier-function (CBF) velocity projection.
+#
+# Modes (HandClearanceConfig.mode):
+#   'flat' (default) : legacy behaviour, a flat `hand_scale` (0.35x) cap whenever a hand is seen.
+#   'ramp'           : isotropic 3D clearance ramp on ||p_tcp - p_hand||:
+#                        >= far_m (35 cm) -> 1.0x, smoothstep down to near_scale (0.15x) at near_m (12 cm),
+#                        linear down to 0.0x (hold) at stop_m (10 cm) and below.
+#   'cbf'            : same ramp, but applied only to the velocity component *toward* each hand
+#                      (and optionally toward envelope boundaries). Tangential / receding motion keeps
+#                      full speed. Inside stop_m the whole vector is additionally capped at
+#                      hold_tangential_scale, because hand positions are noisy centroids.
+#
+# Any mode that cannot locate the hand in the TCP frame falls back to the flat cap (fail-safe).
+# ---------------------------------------------------------------------------
+
+HAND_CLEARANCE_MODES = ('flat', 'ramp', 'cbf')
+
+# A barrier is (signed_clearance_m, outward_unit_normal, name, allowed_approach_speed).
+# allowed_approach_speed is in the same units as the commanded velocity (fraction of full speed).
+Barrier = tuple[float, np.ndarray, str, float]
+
+
+@dataclass
+class HandClearanceConfig:
+    mode: str = 'flat'
+    far_m: float = 0.35               # full speed at/after this TCP-to-hand distance
+    near_m: float = 0.12              # near_scale reached here
+    near_scale: float = 0.15
+    stop_m: float = 0.10              # 0.0x (approach hold) at/below this distance
+    hold_tangential_scale: float = 0.15  # cbf: |v| cap while inside stop_m
+    hand_radius_m: float = 0.0        # subtracted from centroid distance (hand is not a point)
+    tcp_frame: str = 'world'          # frame of tcp_xyz; hand points in another frame need a transform
+
+
+def hand_clearance_scale(dist_m: float, cfg: HandClearanceConfig | None = None) -> float:
+    """C0-continuous, monotone non-decreasing speed scale in [0, 1] for a TCP-to-hand clearance."""
+    c = cfg or HandClearanceConfig()
+    d = float(dist_m)
+    if not math.isfinite(d):
+        return 0.0 if math.isnan(d) or d < 0 else 1.0
+    stop = max(0.0, float(c.stop_m))
+    near = max(stop, float(c.near_m))
+    far = max(near, float(c.far_m))
+    lo = max(0.0, min(1.0, float(c.near_scale)))
+    if d <= stop:
+        return 0.0
+    if d >= far:
+        return 1.0
+    if d <= near:
+        # linear from 0 at stop to `lo` at near (degenerate stop==near is handled by d <= stop above)
+        return lo * (d - stop) / max(near - stop, 1e-12)
+    t = (d - near) / max(far - near, 1e-12)
+    return lo + (1.0 - lo) * (t * t * (3.0 - 2.0 * t))
+
+
+def _apply_transform(pt: np.ndarray, tf: Any) -> np.ndarray:
+    """Apply a 4x4 homogeneous matrix or an (R, t) pair to a 3D point."""
+    if isinstance(tf, (tuple, list)) and len(tf) == 2:
+        R = np.asarray(tf[0], dtype=np.float64).reshape(3, 3)
+        t = np.asarray(tf[1], dtype=np.float64).reshape(3)
+        return R @ pt + t
+    T = np.asarray(tf, dtype=np.float64).reshape(4, 4)
+    return T[:3, :3] @ pt + T[:3, 3]
+
+
+def _finite_xyz(v: Any) -> np.ndarray | None:
+    try:
+        a = np.asarray(v, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if a.size != 3 or not np.all(np.isfinite(a)):
+        return None
+    return a
+
+
+def hand_points_from_payload(
+    det_payload: dict,
+    *,
+    min_conf: float = 0.40,
+    tcp_frame: str = 'world',
+    hand_to_tcp_frame: Any = None,
+) -> list[tuple[np.ndarray, Any, float]]:
+    """Return [(xyz_in_tcp_frame, original_xyz, confidence)] for every confident `human_hand`.
+
+    Points come from `workspace_intrusion` and from each `detections[]` entry. Without a transform
+    the points are used only when the payload `frame_id` already equals `tcp_frame`; the detector
+    publishes in `jenga_table` by default, so callers must pass the table->world transform.
+    """
+    frame = str(det_payload.get('frame_id', 'jenga_table'))
+    if hand_to_tcp_frame is None and frame != str(tcp_frame):
+        return []
+    raw: list[tuple[Any, float]] = []
+    intr = det_payload.get('workspace_intrusion') or {}
+    if isinstance(intr, dict) and intr.get('human_hand'):
+        try:
+            conf = float(intr.get('confidence', 1.0))
+        except (TypeError, ValueError):
+            conf = float('nan')
+        if conf >= min_conf:
+            raw.append((intr.get('xyz_m'), conf))
+    for d in det_payload.get('detections') or ():
+        if isinstance(d, dict) and d.get('class_name') == 'human_hand':
+            try:
+                conf = float(d.get('confidence', 0.0))
+            except (TypeError, ValueError):
+                continue
+            if conf >= min_conf:
+                raw.append((d.get('xyz_m'), conf))
+    out: list[tuple[np.ndarray, Any, float]] = []
+    for xyz, conf in raw:
+        a = _finite_xyz(xyz)
+        if a is None:
+            continue
+        if hand_to_tcp_frame is not None:
+            try:
+                a = _apply_transform(a, hand_to_tcp_frame)
+            except (TypeError, ValueError):
+                return []
+            if not np.all(np.isfinite(a)):
+                continue
+        out.append((a, xyz, conf))
+    return out
+
+
+def hand_barriers(
+    tcp_xyz: Sequence[float],
+    hand_points: Sequence[np.ndarray],
+    cfg: HandClearanceConfig | None = None,
+) -> tuple[list[Barrier], float | None]:
+    """Build one CBF barrier per hand point, plus the |v| cap implied by the closest hand.
+
+    Returns (barriers, max_norm). max_norm is None unless some hand is inside stop_m, in which case it
+    is hold_tangential_scale (or 0.0 if the TCP sits on the hand centroid and no normal exists).
+    """
+    c = cfg or HandClearanceConfig()
+    p = np.asarray(tcp_xyz, dtype=np.float64)
+    out: list[Barrier] = []
+    max_norm: float | None = None
+    for k, h in enumerate(hand_points):
+        diff = p - np.asarray(h, dtype=np.float64)
+        dc = float(np.linalg.norm(diff))
+        d = dc - float(c.hand_radius_m)
+        if dc < 1e-6:
+            max_norm = 0.0
+            continue
+        n = diff / dc
+        out.append((d, n, f'human_hand[{k}]', hand_clearance_scale(d, c)))
+        if d <= float(c.stop_m):
+            cap = max(0.0, float(c.hold_tangential_scale))
+            max_norm = cap if max_norm is None else min(max_norm, cap)
+    return out, max_norm
+
+
+def envelope_cbf_barriers(
+    candidates: Sequence[tuple[float, np.ndarray, str]], cfg: EnvelopeConfig,
+) -> list[Barrier]:
+    """Turn `envelope_barriers` output into CBF barriers using the envelope's own sqrt ramp.
+
+    The allowed approach speed follows evaluate_envelope's curve (1.0 outside slow_zone_m, down to
+    min_scale at the boundary). Like the existing envelope it never brakes below min_scale; hard
+    stops remain the job of MotionGate / the table floor clamp.
+    """
+    out: list[Barrier] = []
+    zone = max(float(cfg.slow_zone_m), 1e-6)
+    for d, n, name in candidates:
+        if not cfg.enabled or d >= zone:
+            a = 1.0
+        else:
+            t = max(0.0, min(1.0, float(d) / zone))
+            a = cfg.min_scale + (1.0 - cfg.min_scale) * math.sqrt(t)
+        out.append((float(d), np.asarray(n, dtype=np.float64), name, float(a)))
+    return out
+
+
+def _floor4(x: float) -> float:
+    """Round a speed scale *down* to 4 dp so display rounding can never loosen a cap."""
+    return math.floor(float(x) * 1e4) / 1e4
+
+
+def _approach(v: np.ndarray, n: np.ndarray) -> float:
+    return float(-np.dot(n, v))
+
+
+def uniform_safe_scale(
+    v: Sequence[float], barriers: Sequence[Barrier], max_norm: float | None = None,
+) -> float:
+    """Largest k in [0, 1] such that k*v satisfies every barrier (pure speed scaling, no redirection)."""
+    vv = np.asarray(v, dtype=np.float64)
+    if not np.all(np.isfinite(vv)):
+        return 0.0
+    k = 1.0
+    for _, n, _, a in barriers:
+        if not np.all(np.isfinite(n)) or not math.isfinite(a):
+            return 0.0
+        ap = _approach(vv, n)
+        if ap > max(a, 0.0):
+            k = min(k, max(a, 0.0) / ap)
+    if max_norm is not None:
+        vn = float(np.linalg.norm(vv))
+        if vn > max_norm:
+            k = min(k, max(0.0, max_norm) / vn)
+    return max(0.0, min(1.0, k))
+
+
+def cbf_project_velocity(
+    v: Sequence[float],
+    barriers: Sequence[Barrier],
+    *,
+    max_norm: float | None = None,
+    iters: int = 200,
+    tol: float = 1e-9,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Minimally modify commanded velocity `v` so that, for every barrier, approach speed <= allowed.
+
+    Solves  min ||v' - v||  s.t.  -n_i . v' <= a_i  (and ||v'|| <= max_norm)  with Dykstra's
+    alternating projections. Because v' = 0 is always feasible, the result is the Euclidean
+    projection onto a convex set containing the origin, so ||v'|| <= ||v|| and tangential motion is
+    preserved wherever possible.
+
+    Guarantees, checked on every call before returning:
+      * every barrier constraint and max_norm hold,
+      * ||v'|| <= ||v||,
+      * approach speed toward each barrier never exceeds the commanded approach speed
+        (max(0, -n.v') <= max(0, -n.v)), i.e. redirection never pushes the TCP toward another hazard.
+    If the projection would break any of these (e.g. two hands on opposite sides), the result falls
+    back to uniform scaling k*v, which satisfies all of them trivially.
+    """
+    vv = np.asarray(v, dtype=np.float64).reshape(3)
+    info: dict[str, Any] = {'method': 'unchanged', 'binding': [], 'uniform_scale': 1.0}
+    if not np.all(np.isfinite(vv)):
+        info.update(method='non_finite_input', uniform_scale=0.0)
+        return np.zeros(3), info
+    clean: list[Barrier] = []
+    for d, n, name, a in barriers:
+        nn = np.asarray(n, dtype=np.float64).reshape(3)
+        nl = float(np.linalg.norm(nn))
+        if not np.all(np.isfinite(nn)) or nl < 1e-9 or not math.isfinite(float(a)):
+            info.update(method='invalid_barrier', uniform_scale=0.0, binding=[name])
+            return np.zeros(3), info
+        clean.append((float(d), nn / nl, name, max(0.0, float(a))))
+    if max_norm is not None and not math.isfinite(float(max_norm)):
+        max_norm = 0.0
+    k_uni = uniform_safe_scale(vv, clean, max_norm)
+    info['uniform_scale'] = k_uni
+
+    def violated(x: np.ndarray, slack: float) -> list[str]:
+        bad = [name for _, n, name, a in clean if _approach(x, n) > a + slack]
+        if max_norm is not None and float(np.linalg.norm(x)) > max_norm + slack:
+            bad.append('max_norm')
+        return bad
+
+    info['binding'] = violated(vv, tol)
+    if not info['binding']:
+        return vv.copy(), info
+
+    projs = []
+    for _, n, _, a in clean:
+        def _p(y: np.ndarray, n=n, a=a) -> np.ndarray:
+            s = float(np.dot(n, y)) + a
+            return y - s * n if s < 0.0 else y
+        projs.append(_p)
+    if max_norm is not None:
+        r = max(0.0, float(max_norm))
+
+        def _ball(y: np.ndarray) -> np.ndarray:
+            yn = float(np.linalg.norm(y))
+            return y * (r / yn) if yn > r else y
+        projs.append(_ball)
+
+    x = vv.copy()
+    incr = [np.zeros(3) for _ in projs]
+    for _ in range(max(1, int(iters))):
+        x_prev = x
+        for j, P in enumerate(projs):
+            y = x + incr[j]
+            x = P(y)
+            incr[j] = y - x
+        if float(np.linalg.norm(x - x_prev)) < 1e-12:
+            break
+    # Polish residual infeasibility from finite iterations with a tiny uniform shrink.
+    x = x * uniform_safe_scale(x, clean, max_norm)
+
+    ok = not violated(x, tol) and float(np.linalg.norm(x)) <= float(np.linalg.norm(vv)) + tol
+    if ok:
+        for _, n, _, _ in clean:
+            if max(0.0, _approach(x, n)) > max(0.0, _approach(vv, n)) + tol:
+                ok = False
+                break
+    if ok:
+        info['method'] = 'projected'
+        return x, info
+    info['method'] = 'uniform_fallback'
+    return vv * k_uni, info
+
+
 def evaluate_semantic_caution(
     det_payload: dict | None,
     now_mono: float,
@@ -448,12 +772,28 @@ def evaluate_semantic_caution(
     hand_scale: float = 0.35,
     min_conf: float = 0.40,
     enabled: bool = True,
+    clearance: HandClearanceConfig | None = None,
+    tcp_xyz: Sequence[float] | None = None,
+    hand_to_tcp_frame: Any = None,
+    move_dir: Sequence[float] | None = None,
+    cmd_speed_frac: float = 1.0,
+    extra_barriers: Sequence[Barrier] = (),
 ) -> dict:
     """Advisory shared-autonomy speed cap when ROCm YOLOE-26s-seg detects a human hand in workspace.
 
+    With the default `clearance` (mode 'flat') the result is identical to the legacy flat cap.
+    Mode 'ramp' scales by 3D TCP-to-hand clearance; mode 'cbf' additionally brakes only the
+    approaching velocity component (see `cbf_project_velocity`). Extra result keys in those modes:
+      clearance_m, hold, mode, and for cbf with `move_dir`: velocity (projected vector, same units
+      as move_dir * cmd_speed_frac), velocity_scale (|v'|/|v|), cbf_method, binding.
+    In 'cbf' mode `speed_scale` is the *uniform* factor that keeps the un-redirected command safe,
+    so callers that can only scale `move_dir` stay correct; callers that can steer should use
+    `velocity`.
+
     Fail-safe invariants:
-      - Never accelerates (`speed_scale` in (0, 1.0]).
+      - Never accelerates (`speed_scale` in [0, 1.0]; 0.0 only in ramp/cbf hold).
       - Decays automatically to 1.0 after `max_age_s` if perception stops publishing.
+      - If a hand is detected but cannot be located in the TCP frame, falls back to the flat cap.
       - Advisory speed cap only; never overrides MotionGate or envelope hard stops.
     """
     idle = {'active': False, 'speed_scale': 1.0, 'reason': '', 'hand_xyz_m': None, 'confidence': 0.0}
@@ -461,22 +801,76 @@ def evaluate_semantic_caution(
         return idle
     if det_stamp_mono <= 0.0 or (float(now_mono) - float(det_stamp_mono)) > float(max_age_s):
         return idle
+    flat: dict | None = None
     intr = det_payload.get('workspace_intrusion') or {}
     if isinstance(intr, dict) and intr.get('human_hand') and float(intr.get('confidence', 1.0)) >= min_conf:
-        return {
+        flat = {
             'active': True,
             'speed_scale': float(hand_scale),
             'reason': 'human_hand_caution',
             'hand_xyz_m': intr.get('xyz_m'),
             'confidence': float(intr.get('confidence', 1.0)),
         }
-    for d in det_payload.get('detections') or ():
-        if isinstance(d, dict) and d.get('class_name') == 'human_hand' and float(d.get('confidence', 0.0)) >= min_conf:
-            return {
-                'active': True,
-                'speed_scale': float(hand_scale),
-                'reason': 'human_hand_caution',
-                'hand_xyz_m': d.get('xyz_m'),
-                'confidence': float(d.get('confidence', 0.0)),
-            }
-    return idle
+    if flat is None:
+        for d in det_payload.get('detections') or ():
+            if isinstance(d, dict) and d.get('class_name') == 'human_hand' and float(d.get('confidence', 0.0)) >= min_conf:
+                flat = {
+                    'active': True,
+                    'speed_scale': float(hand_scale),
+                    'reason': 'human_hand_caution',
+                    'hand_xyz_m': d.get('xyz_m'),
+                    'confidence': float(d.get('confidence', 0.0)),
+                }
+                break
+    if flat is None:
+        return idle
+
+    c = clearance or HandClearanceConfig()
+    mode = c.mode if c.mode in HAND_CLEARANCE_MODES else 'flat'
+    if mode == 'flat':
+        return flat
+    tcp = None if tcp_xyz is None else _finite_xyz(tcp_xyz)
+    pts = [] if tcp is None else hand_points_from_payload(
+        det_payload, min_conf=min_conf, tcp_frame=c.tcp_frame, hand_to_tcp_frame=hand_to_tcp_frame,
+    )
+    if not pts:
+        out = dict(flat)
+        out.update(mode=mode, reason='human_hand_caution_unlocated', clearance_m=None, hold=False)
+        return out
+
+    dists = [float(np.linalg.norm(tcp - h)) - float(c.hand_radius_m) for h, _, _ in pts]
+    j = int(np.argmin(dists))
+    d_min = dists[j]
+    iso = hand_clearance_scale(d_min, c)
+    out = {
+        'active': True,
+        'speed_scale': _floor4(iso),
+        'reason': 'human_hand_hold' if iso <= 0.0 else 'human_hand_clearance',
+        'hand_xyz_m': pts[j][1],
+        'confidence': float(pts[j][2]),
+        'clearance_m': round(d_min, 4),
+        'hold': bool(iso <= 0.0),
+        'mode': mode,
+    }
+    if mode != 'cbf' or move_dir is None:
+        return out
+    u = _finite_xyz(move_dir)
+    if u is None:
+        return out
+    v = u * max(0.0, float(cmd_speed_frac))
+    if float(np.linalg.norm(v)) < 1e-12:
+        out.update(speed_scale=1.0, velocity=[0.0, 0.0, 0.0], velocity_scale=1.0, cbf_method='zero_command', binding=[])
+        return out
+    bars, max_norm = hand_barriers(tcp, [h for h, _, _ in pts], c)
+    v_out, info = cbf_project_velocity(v, list(bars) + list(extra_barriers), max_norm=max_norm)
+    vn = float(np.linalg.norm(v))
+    out.update(
+        speed_scale=_floor4(info['uniform_scale']),
+        velocity=[float(x) for x in v_out],
+        velocity_scale=round(float(np.linalg.norm(v_out)) / vn, 4),
+        cbf_method=info['method'],
+        binding=list(info['binding']),
+        hold=bool(max_norm is not None),
+    )
+    out['reason'] = 'human_hand_hold' if out['hold'] else 'human_hand_cbf'
+    return out
