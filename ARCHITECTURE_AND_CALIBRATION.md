@@ -336,4 +336,4 @@ calibration yaml/history, bags, model weights.
 ## 13. `v8.2-merged-v6.1` Unified Release Notes
 - Integrates `v6.1` safety/calibration/offline server with Hazem `v8.1` teleop/UI/camera/depth features (`4b.1–4b.9`, `T1–T5`).
 - `calib_wizard.py` Step B uses a bounded, F/T-guarded `/twin/touch_off_lease` (`TTL 3 s`, `90 s` cap, XY cylinder, `5 mm/s`, `2.5 N` F/T stop) instead of `--clearance-mm 0` restarts, and commits validated fits via `calib_store.py`.
-- `depth_objects.py` enforces Trap `T2` wrist gating + `85 mm` FK robot capsules + vectorized `<8 ms` CPU heightmap + Trap `T4` `--hybrid` 60 mm `wp3_*` corroboration mask.
+- `depth_objects.py` enforces Trap `T2` wrist gating + `85 mm` FK robot capsules + vectorized `<8 ms` CPU heightmap + Trap `T4` `--hybrid` 12 mm height-gated `wp3_*` corroboration mask (was 60 mm).

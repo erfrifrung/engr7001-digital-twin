@@ -352,6 +352,9 @@ if [ $LIVE = 1 ] && [ -z "$REPLAY" ]; then
   fi
 fi
 
+# FastDDS SHM profile (falls back to WP3's) + ROCm LD_LIBRARY_PATH, exported before WP3/perception start
+source "$ROS/perception_env.sh"
+
 # ---------------------------------------------------------------- 3. WP3 live / replay (when perception uses wp3 or hybrid)
 if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] || [ -n "$REPLAY" ]; }; then
   WP3_ARGS=(--v4 on --gpu "$GPU_MODE" --third-ns /perception/third --save-dir "$LOGS/wp3_live")
