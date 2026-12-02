@@ -1,5 +1,23 @@
 # digital_twin_v5: GUI + Safety + WP3 V4 (v8.2-merged-v6.1)
 
+## v8.3.1 (2 Dec) — Tier 1 perception/depth fixes (audit of a87b382, rebased on 2e774b4)
+- `depth_objects.py` `_on_gpu_dets`: used an undefined `tg.quat_to_matrix` inside `except Exception: pass`, so the
+  YOLOE `robot_gripper` leak filter never received a gripper. Now uses `quat_to_R` via `gripper_points_world()` and
+  logs (throttled) instead of swallowing errors.
+- Stamped wrist TF lookup passed `builtin_interfaces.msg.Duration(seconds=0.05)` (no such field; tf2 wants
+  `rclpy.duration.Duration`), so every stamped wrist lookup failed. Now `tf_timeout()`. The node also treats the
+  wrist as dynamic when the TF tree hangs `wrist_link` on `link_eef` (`wrist_mount_tf.py`), not only when the
+  calibration file has `T_flange_wrist_link`.
+- `--hybrid` mask: 60 mm -> 12 mm pad (`--hybrid-pad-mm`), and height-gated to the block top + 12 mm so a hand or tool
+  over/next to a WP3 block still becomes an `obj_*` obstacle.
+- Gripper-leak filter is ground-gated: blobs within 30 mm of the table, or more than 30 mm below the gripper centroid,
+  are kept (a block under a descending gripper is no longer deleted from the collision scene).
+- `start_perception.sh`: live `wp3`/`hybrid` bridge uses `--use-scene-json` (`WP3_SCENE_JSON=0` to revert); new
+  `ros/perception_env.sh` (sourced by `start_perception.sh` and `twin.sh`) exports the Fast DDS SHM profile +
+  `RMW_IMPLEMENTATION` and prepends `$ROCM_PATH/lib` to `LD_LIBRARY_PATH` before nodes start.
+  `HSA_OVERRIDE_GFX_VERSION` stays opt-in (`WP3_HSA_OVERRIDE_GFX_VERSION`), as gfx1102 should not need it.
+- Tests: `ros/test_depth_tier1.py` (pure Python, ROS stubbed when absent).
+
 ## v8.2-merged-v6.1 (2 Dec) — 3-Way Merge of v6.1 Safety/Calibration/Offline GUI × Hazem v8.1
 - **Merged base:** Hazem `v8.1` (`digital_twin_v5/` layout, `etee_hold.py` teleop spine with twist/tilt/joint-jog and pre-flip partial paths, `gui/` UX, `cameras.js`, `extras.js`, `sounds.js`, `twin_media.py`, `depth_objects.py`, `fake_cameras.py`, `calib_wizard.py`) unified with `v6.1` modular safety, calibration, server, and GPU perception subsystems.
 - **4a.1 Idempotent Motion-Gate RPC:** `MotionGate` tracks bounded (`256`) `OrderedDict` request-ID state with payload digests, emits `received` before MoveIt planning, re-publishes cached outcomes on identical retries (never rejecting slow >1.5 s plans as `duplicate_request_id`), and emits `completed`/`aborted`.
