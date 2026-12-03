@@ -109,5 +109,5 @@ Workload: `replay_v4_bench.py raw_20261202_201409 --calib wp3_board_20261201_131
 
 - Section 3: (a) happy path to `completed` not shown in sim (step 2 touch-offs); "before" screenshots not taken; only 1 screenshot (Browser pane hidden on the remote session).
 - Twin #2 / WP3 #3 (mask outlines) deferred: conflict with S3. Twin #1, #3 (control) and #5 (docs) deferred and tracked here.
-- Section 5: export-run-summary button, `MARK_GAPS_CLOSURE.md` and replay bookmarks. Not started before the gate; see the final reply.
+- Section 5: run-summary export done (`a050c3a`, verified in sim: `rc_evidence/run_summary/`); `rc_evidence/MARK_GAPS_CLOSURE.md` drafted; replay bookmarks (stretch) not done.
 - Unrelated bugs noticed, not fixed: `ros/test_twin_grasp.py` errors at collection (SystemExit); a cancelled wizard leaves an unusable newest `wp3_board_*` (see gate).
