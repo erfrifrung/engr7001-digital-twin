@@ -1,0 +1,14 @@
+
+== twin unit/regression tests
+........................................s....                            [100%]
+44 passed, 1 skipped in 1.79s
+   PASS: pytest
+
+== scorer selftest (+5 mm x, +10 deg yaw, 1 missing block)
+   PASS: scorer
+
+== WP3 5-set CPU replay benchmark smoke (/tmp/rc_gate/engr7001-perception/versions/v3)
+   sets=4 compute_p50=159.03 ms points_p50=43998 io/set=928.59 ms
+   PASS: bench smoke
+
+RC VERIFY: PASS

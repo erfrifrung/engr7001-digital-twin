@@ -87,6 +87,15 @@ Workload: `replay_v4_bench.py raw_20261202_201409 --calib wp3_board_20261201_131
 - Change tried: back-project and compute normals only at pixels surviving the edge-veil mask. Equivalence **PASS** (117/117 sets: detection + boundary counts identical, max |Δ| 0 on every pose field). But baseline noise is 27.5 % (range/mean of p50), and the candidate was not faster (−27 % mean; other RC work ran on the host at the same time as both "after" runs). The ≥ 10 % beyond noise rule fails, so the change is **reverted** (`99dca92`). Lab PC reference (CPU, 20 sets): ~221 ms/set, ~44k points; here the point count matches (43,647 p50).
 - Lesson for the report: on this laptop host, thermal/background noise (±27 %) is larger than any single-function gain; benchmark on the lab Ryzen with nothing else running.
 
+### Mandatory gate — PASSED (15:58 UTC)
+
+- Bundles → clean `/tmp/rc_gate/{engr7001-digital-twin,engr7001-perception}` via the RUNBOOK flow (`git fetch <bundle> rc-4dec:rc-4dec && git switch rc-4dec`).
+- `bash scripts/rc_verify.sh` → **exit 0** (`rc_evidence/gate_rc_verify.txt`): 44 passed, 1 skipped; scorer selftest PASS; 5-set bench smoke PASS (4 measured sets, compute p50 159 ms, 43,998 points).
+- The first gate run failed on `test_recalibrate.py::test_lab_fit_is_a_usable_reference`. Cause: my sim wizard rehearsal left `~/wp3_board_20261203_155227` (no diagnostics), and the test picks the newest `~/wp3_board_*`. I moved it to `~/rc_sim_artifacts/` and the rerun passed. **Unrelated bug, not fixed:** a cancelled wizard leaves a fit without diagnostics as the newest `wp3_board_*`, so `current_camera_cal()`'s newest-by-mtime fallback would hand Recalibrate an unusable reference.
+- RUNBOOK sim launch from the gate clone: `twin.sh --sim` reached `ready: http://localhost:8020`, `MODE: SIM` from the backend (`rc_evidence/gate_sim_launch.log`).
+- Package: `C:\Users\CEX\Downloads\RC_4DEC_lab_package\` = `twin_rc-4dec.bundle`, `wp3_rc-4dec.bundle`, `RUNBOOK_4DEC.md`, `STATUS.md`. Nothing pushed.
+- Host-local change outside the repos: `~/twin_calibration/last_camera_cal.txt` now points at the bundle's `wp3_board_20261201_131549` (it did not exist before). Delete it to restore.
+
 ## Tomorrow / hardware
 
 - Real-arm checks only under the lab risk assessment: home move inside the wizard (now shown as `waiting_equipment`), touch-off at 5 mm/s.
@@ -98,4 +107,7 @@ Workload: `replay_v4_bench.py raw_20261202_201409 --calib wp3_board_20261201_131
 
 ## Remaining
 
-- Sections 2–5, gate.
+- Section 3: (a) happy path to `completed` not shown in sim (step 2 touch-offs); "before" screenshots not taken; only 1 screenshot (Browser pane hidden on the remote session).
+- Twin #2 / WP3 #3 (mask outlines) deferred: conflict with S3. Twin #1, #3 (control) and #5 (docs) deferred and tracked here.
+- Section 5: export-run-summary button, `MARK_GAPS_CLOSURE.md` and replay bookmarks. Not started before the gate; see the final reply.
+- Unrelated bugs noticed, not fixed: `ros/test_twin_grasp.py` errors at collection (SystemExit); a cancelled wizard leaves an unusable newest `wp3_board_*` (see gate).
