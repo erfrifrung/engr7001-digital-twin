@@ -42,6 +42,13 @@ cd ~/twin_orch_work_20261201/twin_rc/ros && python3 -m pytest -q test_depth_obje
 
 ## Evidence
 
+- Sim GUI (RC `140f4d5`, `twin.sh --sim --fake-cameras --gui-port 8010`, domain 88):
+  - (b) `rc_evidence/screens/after_b1_missing_prerequisite.jpg`: banner `MODE: SIM`; panel **FAILED**, "no current_board_tf.json to use as orientation reference", one action "Fix it, then Retry", and MANUAL TABLE in red. Recovery: I pointed `~/twin_calibration/last_camera_cal.txt` at the bundle's `wp3_board_20261201_131549` (read in place). Retry then failed on a second real prerequisite, "cameras not publishing: /perception/{wrist,tripod,third}/color/image_raw". After I started camera topics from the 2 Dec bag (`ros2 bag play --topics` cameras only), Retry gave run `5bcdb696`, WAITING EQUIPMENT ("wizard process starting"), then WAITING OPERATOR step 1 of 2 with one Continue.
+  - (c) refresh mid-wizard: the Browser pane reload hung (the MJPEG streams kept the page loading, and the pane was hidden on this remote session), so the refresh is shown with what a reloaded page fetches, `/rc_state.json`, in `rc_evidence/gui_sim/session_transcript.txt`: same run, step 1/2, waiting_for, next action Continue.
+  - (a) happy path: Continue → PROCESSING "cameras: measuring the board" → `register_board.py` succeeded on the replayed frames → WAITING OPERATOR "Check corner 0" → Cancel → IDLE "calibration cancelled; previous fits stay active". **Not taken to `completed`**: step 2 needs 4 fingertip touch-offs, which I didn't drive in sim in the time left.
+  - Stale run id → visible no-op notice (launcher log). Two requests sent with `ros2 topic pub --once` never reached the launcher (discovery race), so double-click and stale-step are covered by unit tests only.
+  - "Before" (`739d23a`) screenshots not taken: at `739d23a` the launcher only starts with `--live`, so in sim there is no Recalibrate flow to compare against (and the screenshot budget went to the RC).
+
 - `rc_evidence/section1/old_code_739d23a.txt` — the new regression tests run against `739d23a`'s `ros/`: **3 failed** (leak filter stays empty; stamped wrist lookup returns None; no counters).
 - `rc_evidence/section1/new_code.txt` — RC: **16 passed** (3 new + 13 from PR #4's `test_depth_tier1.py`).
 
