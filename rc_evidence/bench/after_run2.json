@@ -1,0 +1,100 @@
+{
+ "bag": "/mnt/c/Users/CEX/Downloads/lab_data_20261202/bags/raw_20261202_201409",
+ "environment": "offline replay, single worker",
+ "roles": [
+  "tripod",
+  "third"
+ ],
+ "wrist": "excluded: no joint states/TF in bag, wrist pose unknown",
+ "gpu": {
+  "mode": "off",
+  "ok": true,
+  "active": "cpu_numpy",
+  "use_gpu": false,
+  "fallback": false,
+  "reason": "gpu off"
+ },
+ "stitch_backend": "cpu_numpy",
+ "detector_backend": "cpu_numpy",
+ "detector_learned": {
+  "available": false,
+  "reason": "no_weights_configured",
+  "model_id": null,
+  "backend": null,
+  "prompt_mode": null,
+  "prompts": [],
+  "last_infer_ms": 0.0,
+  "last_batch_size": 0
+ },
+ "boundary_backend": "cpu_geom",
+ "load_s": 277.3,
+ "io_decode": {
+  "load_s": 277.26,
+  "rgbd_pairs_decoded": 318,
+  "ms_per_pair_amortised": 871.9,
+  "ms_per_set_amortised": 1743.79,
+  "note": "bag read+decode is one eager pass before the compute loop; compute latencies exclude it"
+ },
+ "pairing": {
+  "tripod": {
+   "rgbd_pairs": 166,
+   "dropped": {
+    "colour_stale": 0,
+    "depth_stale": 0,
+    "unpaired": 52
+   },
+   "pair_hz": 11.11
+  },
+  "third": {
+   "rgbd_pairs": 152,
+   "dropped": {
+    "colour_stale": 0,
+    "depth_stale": 0,
+    "unpaired": 62
+   },
+   "pair_hz": 10.31
+  }
+ },
+ "sets_assembled": 120,
+ "sets_unsynced": 6,
+ "sync_ms": 70.0,
+ "recorded_set_rate_hz": 10.05,
+ "warmup_sets": 3,
+ "measured_sets": 117,
+ "throughput_sets_per_s": 3.37,
+ "latency_ms": {
+  "stitch": {
+   "p50": 236.95,
+   "p95": 503.55,
+   "max": 710.51
+  },
+  "encode": {
+   "p50": 5.32,
+   "p95": 15.76,
+   "max": 28.5
+  },
+  "detect": {
+   "p50": 5.86,
+   "p95": 17.85,
+   "max": 30.01
+  },
+  "boundary": {
+   "p50": 6.98,
+   "p95": 18.04,
+   "max": 30.98
+  },
+  "total": {
+   "p50": 254.95,
+   "p95": 547.91,
+   "max": 756.78
+  }
+ },
+ "points_p50": 43647,
+ "wp3c_bytes_p50": 523824,
+ "per_view_points_last": {
+  "tripod": 123045,
+  "third": 110463
+ },
+ "detections_last": 1,
+ "boundary_objects_last": 1
+}

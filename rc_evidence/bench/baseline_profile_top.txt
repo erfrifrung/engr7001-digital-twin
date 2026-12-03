@@ -1,0 +1,17 @@
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+      234   11.294    0.048   15.686    0.067 /home/cex/wp3_rc/versions/v3/wp3_live/gpu_env_stitcher.py:349(_extract_view)
+      117    2.635    0.023   23.042    0.197 /home/cex/wp3_rc/versions/v3/wp3_live/gpu_env_stitcher.py:563(stitch)
+      234    2.239    0.010    4.597    0.020 /home/cex/wp3_rc/versions/v3/wp3_live/gpu_env_stitcher.py:421(_voxel_fuse_tier)
+     4692    2.075    0.000    2.075    0.000 {method 'reduce' of 'numpy.ufunc' objects}
+      234    1.209    0.005    1.209    0.005 {method 'argsort' of 'numpy.ndarray' objects}
+      234    0.949    0.004    1.156    0.005 /usr/lib/python3/dist-packages/numpy/core/numeric.py:1468(cross)
+     4683    0.858    0.000    0.858    0.000 {method 'astype' of 'numpy.ndarray' objects}
+      234    0.544    0.002    0.733    0.003 /home/cex/wp3_rc/versions/v3/wp3_live/gpu_env_stitcher.py:186(_edge_veil_mask)
+      117    0.475    0.004    0.475    0.004 {HoughLinesP}
+      234    0.417    0.002    0.417    0.002 {method 'nonzero' of 'numpy.ndarray' objects}
+      469    0.414    0.001    1.790    0.004 /usr/lib/python3/dist-packages/numpy/lib/arraysetops.py:323(_unique1d)
+      117    0.350    0.003    0.844    0.007 /home/cex/wp3_rc/versions/v3/wp3_live/gpu_object_detector.py:743(detect_from_points_and_views)
+      117    0.248    0.002    0.248    0.002 {method 'at' of 'numpy.ufunc' objects}
+     1638    0.234    0.000    0.234    0.000 /usr/lib/python3/dist-packages/numpy/core/_methods.py:90(_clip)
+
+

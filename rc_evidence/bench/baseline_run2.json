@@ -1,0 +1,99 @@
+{
+ "bag": "/mnt/c/Users/CEX/Downloads/lab_data_20261202/bags/raw_20261202_201409",
+ "environment": "offline replay, single worker",
+ "roles": [
+  "tripod",
+  "third"
+ ],
+ "wrist": "excluded: no joint states/TF in bag, wrist pose unknown",
+ "gpu": {
+  "mode": "off",
+  "ok": true,
+  "active": "cpu_numpy",
+  "use_gpu": false,
+  "fallback": false,
+  "reason": "gpu off"
+ },
+ "stitch_backend": "cpu_numpy",
+ "detector_backend": "cpu_numpy",
+ "detector_learned": {
+  "available": false,
+  "reason": "no_weights_configured",
+  "model_id": null,
+  "backend": null,
+  "prompt_mode": null,
+  "prompts": [],
+  "last_infer_ms": 0.0
+ },
+ "boundary_backend": "cpu_geom",
+ "load_s": 193.2,
+ "io_decode": {
+  "load_s": 193.21,
+  "rgbd_pairs_decoded": 318,
+  "ms_per_pair_amortised": 607.57,
+  "ms_per_set_amortised": 1215.15,
+  "note": "bag read+decode is one eager pass before the compute loop; compute latencies exclude it"
+ },
+ "pairing": {
+  "tripod": {
+   "rgbd_pairs": 166,
+   "dropped": {
+    "colour_stale": 0,
+    "depth_stale": 0,
+    "unpaired": 52
+   },
+   "pair_hz": 11.11
+  },
+  "third": {
+   "rgbd_pairs": 152,
+   "dropped": {
+    "colour_stale": 0,
+    "depth_stale": 0,
+    "unpaired": 62
+   },
+   "pair_hz": 10.31
+  }
+ },
+ "sets_assembled": 120,
+ "sets_unsynced": 6,
+ "sync_ms": 70.0,
+ "recorded_set_rate_hz": 10.05,
+ "warmup_sets": 3,
+ "measured_sets": 117,
+ "throughput_sets_per_s": 5.96,
+ "latency_ms": {
+  "stitch": {
+   "p50": 140.6,
+   "p95": 211.5,
+   "max": 298.28
+  },
+  "encode": {
+   "p50": 4.74,
+   "p95": 7.43,
+   "max": 10.77
+  },
+  "detect": {
+   "p50": 5.09,
+   "p95": 11.19,
+   "max": 13.5
+  },
+  "boundary": {
+   "p50": 5.89,
+   "p95": 10.77,
+   "max": 14.19
+  },
+  "total": {
+   "p50": 157.05,
+   "p95": 240.33,
+   "max": 323.97
+  }
+ },
+ "points_p50": 43647,
+ "wp3c_bytes_p50": 523824,
+ "per_view_points_last": {
+  "tripod": 123045,
+  "third": 110463
+ },
+ "detections_last": 1,
+ "boundary_objects_last": 1
+}

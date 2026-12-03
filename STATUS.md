@@ -15,14 +15,14 @@ Sim / replay only. `ROS_DOMAIN_ID=88` for every test (never 67). Real mode never
 | PR | Head | Own commits on `2e774b4` | Disposition in `rc-4dec` |
 |---|---|---|---|
 | Twin #1 control/safety/health (envelope CBF) | `ae9121b` | 3 | **deferred** — control change, out of RC scope; tracked in inventory |
-| Twin #2 YOLOE mask outlines + board reminder | `daf7d51` | 1 | P2 — planned cherry-pick (GUI) with Perception #3 |
+| Twin #2 YOLOE mask outlines + board reminder | `daf7d51` | 1 | **deferred**: cherry-pick conflicts in `gui/twin_gui_server.py`, `twin.sh`, `CHANGES.md` with S3 |
 | Twin #3 F-T / held object / hand-clearance mode | `b9395a4` | 2 (incl. one from #1) | **deferred** — control change; `--hand-clearance-mode` default `flat` |
 | Twin #4 depth_objects `tg` + `Duration` fixes | `3c1fdf8` | 1 | **cherry-picked** (Section 1) + counters + real-node regression test |
 | Twin #5 Monte Carlo / FMEA | `57ba78e` | 1 | deferred (docs/evidence only; reuse in MARK_GAPS) |
-| Twin #6 calibration validity + 180° guard | `9112847` | 2 | P2 — planned cherry-pick |
-| WP3 #3 mask outlines in gpu_detections | `998ac80` | 1 | P2 — planned, paired with twin #2 |
-| WP3 #4 Z-buffered mask fusion + batched inference | `8c9d4d0` | 1 | P1 — cherry-pick **after** Section 4 baseline (so the benchmark baseline stays `308f663`) |
-| WP3 #5 calibration validity + 180° guard | `5045772` | 2 | P2 — planned, paired with twin #6 |
+| Twin #6 calibration validity + 180° guard | `9112847` | 2 | **cherry-picked** → `ba159e3`, `945e5ff` (red-team suite 18 passed, 1 xfailed; its `etee_hold.py` change only makes the envelope check use the enclosing world AABB, which is more conservative) |
+| WP3 #3 mask outlines in gpu_detections | `998ac80` | 1 | **deferred** with twin #2 (twin side conflicts with S3) |
+| WP3 #4 Z-buffered mask fusion + batched inference | `8c9d4d0` | 1 | **cherry-picked** → `e98ca5a` (note: it was staged in the WP3 worktree from ~15:27, so the profile run and both "after" benchmark runs include it; baseline runs 1–2 are pure `308f663` + instrumentation) |
+| WP3 #5 calibration validity + 180° guard | `5045772` | 2 | **cherry-picked** → `069d1be`, `fd08344` |
 
 "Combined ROS run passed on lab PC" (earlier claim): **reported, unverified** against these RC SHAs (no matching log found).
 
@@ -54,9 +54,40 @@ README hypothesis ("home move happened, operator never pressed Continue") is **p
 4. Operator was not aware the wizard was waiting: 1796241770–1800 (20:02:50–20:03:20) `arm.log` shows 9 trajectory goals, each cancelled, and 31 Cartesian-path requests (jogging), while the wizard still sat at step 1 of 2.
 5. Code defect (739d23a `ros/calib_wizard.py` L140–149, L101–104): the prompt with its **Continue** button is published *before* the blocking `go_home_gated()`, and `wait()` starts with `capture.clear()`. A Continue pressed during the home move is **silently discarded**, and the prompt never changes after the move ends (it still says "The arm goes to its home pose now"). From the logs, I can't tell whether the operator pressed during those ~5 s or never pressed; either way the UI gave no signal of what it was waiting for.
 
+### Section 3 — calibration UX (commit `cb60e13`)
+
+Path traced: GUI `Recalibrate` (app.js) → `/twin/calib_cmd` (GUI server allow-list) → `calib_launcher.py` (spawns `calib_wizard.py --no-terminal`) → wizard prompts on `/twin/calib_prompt`, answers on `/twin/calib`, home move via `/twin/motion_request` gate.
+- `ros/calib_session.py` is the single server-side state (idle | waiting_operator | waiting_equipment | processing | failed | completed; run_id, step i of N, waiting_for, one next action, timestamps, history). `calib_launcher.py` owns it and publishes `/twin/calib_session` (TRANSIENT_LOCAL); GUI server latches it and serves `/rc_state.json` (mode + session). The page renders only that, so a refresh rebuilds the view.
+- Operator requests are `{cmd: calib_session, action, run_id, step}`; stale/duplicate → no-op with a visible `notice`; one wizard; cancel at any step; retry resumes at the failed step (`table` mode for step 2).
+- Wizard: `waiting_equipment` (motion: arm moving home) during `go_home_gated`, then the Continue prompt only after the move ends. A Continue during the move is now refused visibly instead of vanishing.
+- Mode banner: `TWIN_MODE` exported by `twin.sh` (sim | replay | real) → `/rc_state.json` → fixed top banner.
+- Fits: camera fit = `current_camera_cal()` file + mtime, ack from WP3 `/wp3_live/health` `calibration_epoch` (V4 still publishes it: `wp3_live/contract.py:101`; it changes `#rN` on reload). Table fit = `/twin/table_calibration` (`wp3_table_tf.py`, epoch 0 = manual → loud MANUAL TABLE). States: saved on disk / applied by receiver / receiver acknowledgement unavailable. Per the two-fit rule, the WP3 epoch acknowledges **only the camera fit**; the table fit's consumer is the twin TF publisher, and MoveIt does not acknowledge, which the panel says.
+- Tests: `ros/test_calib_session.py`, 11 pass (happy path, Continue during home move, double-click, stale run/step, single wizard, cancel at each step, retry from failed step, in-wizard retry, missing prerequisite then recovery, refresh rebuild, ack states).
+- P2: Twin #6 (`b81294b`, `9112847`) cherry-picked → `ba159e3`, `945e5ff`; its red-team suite: 18 passed, 1 xfailed. Twin #2 (`daf7d51`) **deferred**: it conflicts with S3 in `gui/twin_gui_server.py`, `twin.sh` and `CHANGES.md`.
+
+### Section 4 — one measured CPU optimisation (WP3): NEGATIVE result, reverted
+
+Workload: `replay_v4_bench.py raw_20261202_201409 --calib wp3_board_20261201_131549 --gpu off --max-sets 120 --warmup 3 --max-bag-seconds 15` (first 15 s of the bag so the decoded frames fit 7 GB WSL RAM; same frames/calib/settings every run). Instrumented (WP3 `13015b4`): bag read+decode is one eager pass reported as `io_decode` (amortised per set), compute = stitch+encode+detect+boundary per set; `--dump-sets` per-set outputs; `--profile` cProfile of the compute loop only.
+
+| Host | Run | Sets | Compute p50 ms | Compute p95 ms | I/O ms/set (amortised) |
+|---|---|---|---|---|---|
+| i7-1185G7, WSL 7 GB | baseline #1 | 117 | 207.2 | 414.1 | 1590 |
+| | baseline #2 | 117 | 157.1 | 240.3 | 1215 |
+| | sparse `_extract_view` #1 | 117 | 209.1 | 490.1 | 1005 |
+| | sparse `_extract_view` #2 | 117 | 255.0 | 547.9 | 1744 |
+
+- Profile (`rc_evidence/bench/baseline_profile_top.txt`): `MultiViewEnvironmentStitcher._extract_view` is the largest cost (11.3 s self of 23.0 s total over 117 sets), then `_voxel_fuse_tier` (2.2 s), `argsort`/`unique` (1.2 s).
+- Change tried: back-project and compute normals only at pixels surviving the edge-veil mask. Equivalence **PASS** (117/117 sets: detection + boundary counts identical, max |Δ| 0 on every pose field). But baseline noise is 27.5 % (range/mean of p50), and the candidate was not faster (−27 % mean; other RC work ran on the host at the same time as both "after" runs). The ≥ 10 % beyond noise rule fails, so the change is **reverted** (`99dca92`). Lab PC reference (CPU, 20 sets): ~221 ms/set, ~44k points; here the point count matches (43,647 p50).
+- Lesson for the report: on this laptop host, thermal/background noise (±27 %) is larger than any single-function gain; benchmark on the lab Ryzen with nothing else running.
+
 ## Tomorrow / hardware
 
-- (filled in as sections complete)
+- Real-arm checks only under the lab risk assessment: home move inside the wizard (now shown as `waiting_equipment`), touch-off at 5 mm/s.
+- Physical: `Δz_board` callipers; one measured printed block, then 4 positions × 0/30/60/90°; V3.2 rows (45° duplicates, > 10 s STALE, 4-corner 15 mm removal, bumped-camera mismatch). See RUNBOOK_4DEC.md §4.
+- Receiver ack on hardware: after Recalibrate, confirm the panel flips camera fit to *applied by receiver* (WP3 `calibration_epoch` gains `#rN`). If WP3 is not running, it must say *receiver acknowledgement unavailable*.
+- Table-fit ack is from the twin's TF publisher only; MoveIt has no acknowledgement topic. Check the scene box positions by eye.
+- GPU / ROCm questions (Section 4 was CPU only): does the lab Ryzen + Radeon ROCm torch load `~/wp3_models/yoloe-26s-seg.pt` offline with the verified manifest? What is stitch latency with `--gpu on` (the torch path is untouched by the CPU optimisation)? Does batched [tripod, third] inference (Perception #4) fit in VRAM alongside the depth stitcher? Is `HSA_OVERRIDE_GFX_VERSION` needed?
+- Replay on the lab PC: `twin.sh --replay` now excludes `/joint_states` and `/tf` from the bag; confirm the sim arm no longer jumps.
 
 ## Remaining
 
