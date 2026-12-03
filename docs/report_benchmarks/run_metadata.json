@@ -1,0 +1,29 @@
+{
+  "suites": {
+    "calib": {
+      "trials": 1000,
+      "seed": 7001,
+      "commit": "2e774b4",
+      "runtime_s": 480.8
+    },
+    "occlusion": {
+      "trials": 1000,
+      "seed": 7001,
+      "commit": "2e774b4",
+      "runtime_s": 99.6
+    },
+    "envelope": {
+      "trials": 1000,
+      "seed": 7001,
+      "commit": "2e774b4",
+      "runtime_s": 0.7
+    }
+  },
+  "python": "3.13.18",
+  "numpy": "2.5.3",
+  "scipy": "1.18.1",
+  "opencv": "5.1.0",
+  "matplotlib": "3.11.2",
+  "jobs": 4,
+  "last_command": "python3 scripts/generate_report_benchmarks.py "
+}
