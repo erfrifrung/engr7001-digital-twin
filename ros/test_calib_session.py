@@ -78,6 +78,7 @@ def test_cancel_at_any_step():
         s = _running()
         prep(s)
         assert s.operator('cancel', s.run_id) == ('cancel', 'cancelling')
+        assert s.operator('cancel', s.run_id) == (None, 'already cancelling')     # double-click on Cancel
         s.on_exit(-15, cancelled=True)
         assert s.state == 'idle' and 'cancelled' in s.notice
 

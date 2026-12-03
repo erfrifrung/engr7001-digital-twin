@@ -1,0 +1,34 @@
+(c) refresh mid-wizard: fresh GET /rc_state.json (what a reloaded page renders)
+SIM waiting_operator 5bcdb696 1/2 | operator: board flat in view, hands clear, press Continue | {'label': 'Continue', 'cmd': 'continue'} | notice:  | cam: unavailable | table: applied manual= True
+stale run id:
+SIM waiting_operator 5bcdb696 1/2 | operator: board flat in view, hands clear, press Continue | {'label': 'Continue', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+stale step:
+SIM waiting_operator 5bcdb696 1/2 | operator: board flat in view, hands clear, press Continue | {'label': 'Continue', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+(a) Continue + immediate double-click:
+SIM processing 5bcdb696 1/2 | cameras: measuring the board (about 20 s) | None | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM processing 5bcdb696 1/2 | cameras: measuring the board (about 20 s) | None | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM processing 5bcdb696 1/2 | cameras: measuring the board (about 20 s) | None | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM processing 5bcdb696 1/2 | cameras: measuring the board (about 20 s) | None | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM processing 5bcdb696 1/2 | cameras: measuring the board (about 20 s) | None | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM processing 5bcdb696 1/2 | cameras: measuring the board (about 20 s) | None | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+SIM waiting_operator 5bcdb696 1/2 | Check corner 0 in the three pictures | {'label': 'Yes, all the same', 'cmd': 'continue'} | notice: stale request for run deadbeef; current run is 5bcdb696. View refreshed. | cam: unavailable | table: applied manual= True
+cancel mid-step (corner-check prompt):
+SIM idle 5bcdb696 1/2 | nothing: press Recalibrate to start | {'label': 'Recalibrate', 'cmd': 'start'} | notice: calibration cancelled; previous fits stay active
+SIM idle 5bcdb696 1/2 | nothing: press Recalibrate to start | {'label': 'Recalibrate', 'cmd': 'start'} | notice: calibration cancelled; previous fits stay active
+SIM idle 5bcdb696 1/2 | nothing: press Recalibrate to start | {'label': 'Recalibrate', 'cmd': 'start'} | notice: calibration cancelled; previous fits stay active
+SIM idle 5bcdb696 1/2 | nothing: press Recalibrate to start | {'label': 'Recalibrate', 'cmd': 'start'} | notice: calibration cancelled; previous fits stay active
+SIM idle 5bcdb696 1/2 | nothing: press Recalibrate to start | {'label': 'Recalibrate', 'cmd': 'start'} | notice: calibration cancelled; previous fits stay active
+6
+[INFO] [1796312624.032001140] [twin_calib_launcher]: calib_session: retry -> resuming at step 1
+[INFO] [1796312693.734866635] [twin_calib_launcher]: calib_session: retry -> resuming at step 1
+[INFO] [1796313135.169822776] [twin_calib_launcher]: calib_session: continue -> stale request for run deadbeef; current run is 5bcdb696. View refreshed.
+[INFO] [1796313257.779507125] [twin_calib_launcher]: calib_session: cancel -> cancelling
+[INFO] [1796313258.247070876] [twin_calib_launcher]: calib_session: cancel -> cancelling
+[INFO] [1796313258.762717404] [twin_calib_launcher]: calib_session: cancel -> cancelling

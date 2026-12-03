@@ -42,6 +42,8 @@ class CalibSession:
     # ------------------------------------------------------------------ helpers
     def _set(self, state, waiting_for, next_action, message=None):
         assert state in STATES
+        if (state, waiting_for) != (self.state, self.waiting_for):
+            self.notice = ''                              # a no-op notice belongs to the state it was raised in
         self.state, self.waiting_for, self.next_action = state, waiting_for, next_action
         if message is not None:
             self.message = message
@@ -101,9 +103,9 @@ class CalibSession:
     def on_exit(self, rc, cancelled):
         self.proc_alive = False
         if cancelled:
-            self.notice = 'calibration cancelled; previous fits stay active'
             self._set('idle', 'nothing: press Recalibrate to start', {'label': 'Recalibrate', 'cmd': 'start'},
                       'cancelled')
+            self.notice = 'calibration cancelled; previous fits stay active'
         elif rc == 0:
             self._set('completed', 'nothing: calibration finished', {'label': 'Recalibrate again', 'cmd': 'start'},
                       'calibration finished')
@@ -124,6 +126,8 @@ class CalibSession:
         if cmd == 'cancel':
             if not (self.active() or self.proc_alive or self.state == 'failed'):
                 return self._noop('nothing to cancel')
+            if self.waiting_for == 'wizard stopping (cancel)':
+                return self._noop('already cancelling')
             if not self.proc_alive:
                 self.on_exit(None, cancelled=True)
                 return None, 'cancelled'
