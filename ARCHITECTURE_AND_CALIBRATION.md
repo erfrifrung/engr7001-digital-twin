@@ -108,7 +108,7 @@ rules above, the server-side rebuilding of browser requests and keeping the GUI 
 | `/twin/motion_authority` | String JSON, transient-local | etee_hold → guards | node, pid, real, pose-set id, 1 Hz |
 | `/twin/intent_preview` | String JSON `twin_intent_preview_v1` | etee_hold → GUI layer 9 | 1.5 s horizon, `kind ∈ idle/tip_line/trajectory`, `arm_q[16][6]` rad, `tip_path[16][3]` m in `world`; 10 Hz; display only |
 | `/twin/state` | String JSON | etee_hold → GUI, recorder | fingertips m (`world`), yaw deg, moving, source, envelope, slots, F/T |
-| `/twin/ft_wrench` | String JSON | etee_hold → GUI | 3-sample median N / Nm, `contact_state`, `frame_id`; from `/xarm/uf_ft_sensor_ext_data` (or `uf_ftsensor_ext_states`) |
+| `/twin/ft_wrench` | String JSON | etee_hold → GUI | 3-sample median N / Nm, `contact_state`, `frame_id`; from `/xarm/uf_ft_sensor_ext_data` (or `uf_ftsensor_ext_states`); `gravity_comp` {enabled, active, reason, mass_kg, delta_force_n, tilt_from_tare_deg} (`--ft-gravity-comp`, default off) |
 | `/twin/table_calibration` | String JSON, transient-local | wp3_table_tf → bridge, GUI, recorder | `calibration_epoch` (0 = manual), method, quality |
 | `/twin/calibration_status` | String JSON `twin_calibration_status_v1` | fiducial_self_calib → GUI | samples, rejects, fit/held-out mm, drift mm (report only), active epoch |
 | `/twin/scene_built` | String | build_scene → etee_hold | re-apply finger/gripper ACM after a scene rebuild |
@@ -116,7 +116,8 @@ rules above, the server-side rebuilding of browser requests and keeping the GUI 
 | `/wp3_live/stitched_cloud_bin` | UInt8MultiArray, WP3C v2 | WP3 → GUI server (→ :9091, `/ws/pointcloud`) | §3.1 |
 | `/wp3_live/gpu_detections` | String JSON `wp3_gpu_detections_v1` | WP3 → GUI | `jenga_table`, m/rad, `method`, `tier`, `provenance`, `learned`, `advisory_only: true` |
 | `/wp3_live/object_boundaries` | String JSON | WP3 → GUI | footprints, OBBs, grasp axes, 5/15 mm shells; tiers `geometry_proven`, `ambiguous_cluster`, `gpu_detected` (advisory) |
-| `/wp3_live/health` | String JSON | WP3 → bridge, GUI | `gpu_telemetry`: backend, fallback reason, stitch ms, frame age ms, seq, dropped, `calibration_epoch_tag` |
+| `/wp3_live/health` | String JSON | WP3 → bridge, GUI | `gpu_telemetry`: backend, fallback reason, stitch ms, frame age ms, seq, dropped, `calibration_epoch_tag`; also read by etee_hold for the degraded-perception 0.40x speed caution (`ros/wp3_health_caution.py`) |
+| `/twin/held_object` | String JSON `twin_held_object_v1` (latched) | etee_hold → WP3 | held block id, `wp3_track_id`, fingertip keep-out box, release pose (`ros/held_object_feedback.py`) |
 
 `wp3_scene_bridge.py` never inserts `gpu_only`/`gpu_detected` tracks into MoveIt and clears all poses when either the
 WP3 calibration epoch or the twin table epoch changes (mixed calibration).

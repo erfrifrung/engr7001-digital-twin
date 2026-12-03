@@ -15,6 +15,9 @@ DEFAULT_LIVE_PERCEPTION="wp3"   # Default live perception source: wp3 | depth | 
 #   --manual-table  --board-thickness-mm MM  --speed M_S  --rviz  --no-mock
 #   --bind ADDR --allow-origin HOST --rosbridge --etee-bind ADDR --etee-allow-ip IP
 #   --gui-port P --pc-port P --etee-port P --rosbridge-port P --allow-wp3-bootstrap
+#   --hand-clearance-mode flat|ramp|cbf   = hand caution: flat 0.35x (default) or 35->10 cm distance ramp / CBF
+#   --no-health-caution                   = no 0.40x cap while /wp3_live/health is degraded
+#   --ft-gravity-comp --tool-mass-kg KG [--tool-com-m "X Y Z"]  = tilted-wrist F/T gravity comp (supervised only)
 #   --cleanup                             = stop ONLY processes recorded by a previous twin.sh run
 #   --live camera positions: wrist_mount_tf.py (wrist on the arm) from WP3_BOARD_TF, last_camera_cal.txt or newest fit; --fixed-wrist
 set -u
@@ -36,6 +39,11 @@ SEMANTIC_WEIGHTS="${WP3_SEMANTIC_WEIGHTS:-}"
 VISUAL_PROMPTS="${WP3_VISUAL_PROMPTS:-}"
 SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
 NO_HAND_SLOWDOWN=0
+NO_HEALTH_CAUTION=0
+HAND_MODE=flat
+FT_GRAV_COMP=0
+TOOL_MASS_KG=""
+TOOL_COM_M=""
 FIXED_WRIST=0
 
 die() { printf '\033[1;31m[twin] %s\033[0m\n' "$*" >&2; [ -n "${RUNLOG:-}" ] && echo "FATAL: $*" >> "$RUNLOG"; exit 1; }
@@ -75,6 +83,11 @@ while [ $# -gt 0 ]; do
     --visual-prompts) need "$@"; VISUAL_PROMPTS="$2"; shift ;;
     --semantic-prompts) need "$@"; SEMANTIC_PROMPTS="$2"; shift ;;
     --no-hand-slowdown) NO_HAND_SLOWDOWN=1 ;;
+    --no-health-caution) NO_HEALTH_CAUTION=1 ;;
+    --hand-clearance-mode) need "$@"; HAND_MODE="$2"; shift ;;
+    --ft-gravity-comp) FT_GRAV_COMP=1 ;;
+    --tool-mass-kg) need "$@"; TOOL_MASS_KG="$2"; shift ;;
+    --tool-com-m) need "$@"; TOOL_COM_M="$2"; shift ;;
     --fixed-wrist) FIXED_WRIST=1 ;;
     --rviz) RVIZ=1 ;;
     --cleanup) DO_CLEANUP=1 ;;
@@ -306,6 +319,12 @@ HOLD_ARGS=(--speed "$SPEED" --confirm-token-file "$CONFIRM_TOKEN_FILE")
 [ "$MODE" = real ] && HOLD_ARGS+=(--real)
 [ $AUTO_CALIB = 1 ] && HOLD_ARGS+=(--allow-active-calibration)
 [ $NO_HAND_SLOWDOWN = 1 ] && HOLD_ARGS+=(--no-hand-slowdown)
+[ $NO_HEALTH_CAUTION = 1 ] && HOLD_ARGS+=(--no-health-caution)
+[ "$HAND_MODE" != flat ] && HOLD_ARGS+=(--hand-clearance-mode "$HAND_MODE")
+[ $FT_GRAV_COMP = 1 ] && HOLD_ARGS+=(--ft-gravity-comp)
+[ -n "$TOOL_MASS_KG" ] && HOLD_ARGS+=(--tool-mass-kg "$TOOL_MASS_KG")
+# --tool-com-m "X Y Z" (one quoted argument, metres in the F/T sensor frame)
+[ -n "$TOOL_COM_M" ] && { read -r -a _com <<< "$TOOL_COM_M"; [ ${#_com[@]} = 3 ] || die "--tool-com-m needs \"X Y Z\""; HOLD_ARGS+=(--tool-com-m "${_com[@]}"); }
 if [ "$MODE" = real ]; then
   timeout 60 python3 build_scene.py > "$LOGS/scene.log" 2>&1 || die "build_scene failed: see $LOGS/scene.log"
 fi

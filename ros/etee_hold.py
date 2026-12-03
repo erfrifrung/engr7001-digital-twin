@@ -79,7 +79,14 @@ from envelope_protection import (
     lowest_tool_z,
     tool_envelope_bounds,
 )
+try:                                   # PR #1 (hand clearance ramp / CBF); absent on older envelope_protection
+    from envelope_protection import HandClearanceConfig
+except ImportError:                    # pragma: no cover - depends on merge order
+    HandClearanceConfig = None
 from etee_input import describe_direction, pad_command, speed_fraction
+from ft_gravity_comp import FTGravityCompensator, ToolGravityModel, predicted_gravity_shift_n
+from held_object_feedback import TOPIC as HELD_OBJECT_TOPIC, HeldObjectFeedback
+from wp3_health_caution import HealthCaution
 from target_slots import DEFAULT_SLOTS, check_slot_alignment
 from xarm_kin import fk_tcp
 
@@ -88,6 +95,7 @@ STALE_S = 0.5
 PLAN_LENGTH = 0.50           # m, longest single hold; it normally ends at a limit first
 RAMP_M = 0.015               # m, eases in and out over this distance at the start and end of a path
 MIN_SPEED_FRACTION = 0.35
+HAND_HOLD_FRAC = 0.02        # ramp/cbf hand modes: below 2 % of full speed the hold stops instead of crawling
 JOINT_STEP_MAX = 0.30        # rad: the arm's measured start must match MoveIt's start state within this
 MIN_CLEARANCE = 0.0015       # m above the MODELLED table top (fingertip height); v4: was 6 mm
 _fx0, _fx1, _fy0, _fy1 = bs.fence_limits()     # fingertips stay inside the table-edge walls (see build_scene.py)
@@ -369,6 +377,32 @@ class EteeHold(pp.PickPlace):
         self._last_gpu_dets = None
         self._last_gpu_dets_t = 0.0
         self.create_subscription(String, '/wp3_live/gpu_detections', self.on_gpu_detections, 5)
+        # Tier 2: degraded /wp3_live/health -> advisory speed cap (min() with envelope + hand caution)
+        self.health_caution = HealthCaution(enabled=not getattr(args, 'no_health_caution', False),
+                                            degraded_scale=float(getattr(args, 'health_caution_scale', 0.40)))
+        self.last_health_c = {'active': False, 'speed_scale': 1.0, 'reason': 'no_health_topic', 'reasons': []}
+        self.create_subscription(String, '/wp3_live/health', self.on_wp3_health, 5)
+        # Hand clearance ramp / CBF (envelope_protection PR #1). Default 'flat' = the legacy 0.35x cap.
+        self.hand_mode = str(getattr(args, 'hand_clearance_mode', 'flat') or 'flat')
+        if self.hand_mode != 'flat' and HandClearanceConfig is None:
+            print(f'  WARNING: --hand-clearance-mode {self.hand_mode} needs the envelope_protection hand-clearance '
+                  f'update (PR #1); using flat')
+            self.hand_mode = 'flat'
+        self.hand_cfg = None if self.hand_mode == 'flat' else HandClearanceConfig(mode=self.hand_mode, tcp_frame='world')
+        self.T_world_table = None                  # (R, t) from /twin/table_calibration: WP3 jenga_table -> world
+        self.last_hand_c = {'active': False, 'hold': False}
+        self.create_subscription(String, '/twin/table_calibration', self.on_table_calibration, QoSProfile(
+            depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
+        # Tier 2: tilted-wrist tool gravity compensation on the F/T reading (OFF unless --ft-gravity-comp)
+        com = getattr(args, 'tool_com_m', None) or (0.0, 0.0, 0.0)
+        self.ft_grav = FTGravityCompensator(
+            ToolGravityModel(mass_kg=float(getattr(args, 'tool_mass_kg', 0.0) or 0.0), com_s=com),
+            enabled=bool(getattr(args, 'ft_gravity_comp', False)))
+        self._grav_warned_at = 0.0
+        # Tier 2: Twin -> WP3 held-object feedback (latched; on change + 1 Hz heartbeat)
+        self.held_fb = HeldObjectFeedback()
+        self.held_pub = self.create_publisher(String, HELD_OBJECT_TOPIC, QoSProfile(
+            depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
 
         self._scene_cache_t = 0.0
         self._scene_fixed_boxes = []
@@ -452,6 +486,51 @@ class EteeHold(pp.PickPlace):
                 self._last_gpu_dets_t = time.monotonic()
         except Exception:
             pass
+
+    def on_wp3_health(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            data = None
+        self.health_caution.on_health(data, time.monotonic())
+
+    def publish_held(self, payload):
+        if payload is not None:
+            self.held_pub.publish(String(data=json.dumps(payload)))
+
+    def on_table_calibration(self, msg):
+        try:
+            c = json.loads(msg.data)
+            R = tg.quat_to_matrix(tuple(float(v) for v in c['rotation_xyzw']))
+            t = np.asarray([float(v) for v in c['translation']], dtype=np.float64)
+            if np.all(np.isfinite(R)) and np.all(np.isfinite(t)) and t.shape == (3,):
+                self.T_world_table = (np.asarray(R, dtype=np.float64), t)
+        except Exception:
+            pass
+
+    def combined_caution_scale(self, now, tcp=None, move_dir=None, frac=1.0):
+        """min() of the YOLOE hand caution and the degraded-WP3 health caution (both advisory, never > 1.0).
+
+        With --hand-clearance-mode ramp|cbf the hand caution follows the TCP-to-hand distance (WP3 hand points
+        are in jenga_table; /twin/table_calibration supplies table -> world). Without a TCP or table transform
+        envelope_protection falls back to the flat cap. Straight-line holds can only be scaled, so the CBF's
+        uniform `speed_scale` is used, not its redirected velocity."""
+        kw = {}
+        if self.hand_cfg is not None:
+            kw = dict(clearance=self.hand_cfg, tcp_xyz=tcp, hand_to_tcp_frame=self.T_world_table,
+                      move_dir=move_dir, cmd_speed_frac=float(frac))
+        sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t,
+                                          enabled=self.hand_slowdown_on, **kw)
+        self.last_hand_c = sem_c
+        self.last_env['hand_hold'] = bool(sem_c.get('hold', False))
+        if sem_c.get('clearance_m') is not None:
+            self.last_env['hand_clearance_m'] = sem_c['clearance_m']
+        hc = self.health_caution.evaluate(now)
+        self.last_health_c = hc
+        self.last_env['hand_caution'] = sem_c['active']
+        self.last_env['health_caution'] = hc['active']
+        self.last_env['health_caution_reasons'] = list(hc.get('reasons') or [])
+        return min(float(sem_c['speed_scale']), float(hc['speed_scale']))
 
     def on_touch_off_lease(self, msg):
         try:
@@ -794,6 +873,18 @@ class EteeHold(pp.PickPlace):
                  (1, 0, 0): 'tilt gripper left', (-1, 0, 0): 'tilt gripper right'}
         return names.get(tuple(spec[1]), 'rotate gripper')
 
+    def warn_gravity_shift(self, R_target):
+        """Tier 2: with a tool mass given but compensation OFF, say when a tilt will read as F/T 'contact'."""
+        if self.ft_grav.enabled or not self.ft_grav.model.valid or self.ft_grav.tare_R is None:
+            return 0.0
+        shift = predicted_gravity_shift_n(self.ft_grav.model, self.ft_grav.tare_R, R_target)
+        now = time.monotonic()
+        if shift > 1.5 and now - self._grav_warned_at > 5.0:
+            self._grav_warned_at = now
+            print(f'  note: this turn shifts the tool weight on the F/T sensor by ~{shift:.1f} N '
+                  f'(reads as contact; --ft-gravity-comp removes it)')
+        return shift
+
     def plan_rotation(self, spec):
         """Turn the gripper about the FINGERTIP (it stays where it is): twist about the vertical, or tilt; 'level'
         turns it back to pointing straight down (keeping its twist). Returns (solution, reason)."""
@@ -836,6 +927,7 @@ class EteeHold(pp.PickPlace):
                 Rs.append(Rk)
             if not Rs:
                 return None, f'at the tilt or table limit ({TILT_MAX_DEG:.0f} deg / z>={zmin:.3f} m)'
+        self.warn_gravity_shift(Rs[-1])
         waypoints = []
         for Rk in Rs:
             fl = P - Rk[:, 2] * off
@@ -1027,10 +1119,11 @@ class EteeHold(pp.PickPlace):
                 lowest_z=low_z,
             )
             self.last_env['spike_rejects'] = self.input_filter.rejects
-            sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
-            self.last_env['hand_caution'] = sem_c['active']
-            if sem_c['active']:
-                self.last_env['speed_scale'] = round(min(float(self.last_env.get('speed_scale', 1.0)), sem_c['speed_scale']), 3)
+            caution = self.combined_caution_scale(now, tcp=tcp, move_dir=d, frac=frac)
+            if caution < 1.0:
+                self.last_env['speed_scale'] = round(min(float(self.last_env.get('speed_scale', 1.0)), caution), 3)
+        if self.held is not None:
+            self.publish_held(self.held_fb.tick(now, tip_xyz=tcp))
         slot_status = check_slot_alignment(tcp, tcp_yaw, self.slots)
         self.state_pub.publish(String(data=json.dumps({
             'fingertips_m': None if tcp is None else [round(float(v), 4) for v in tcp],
@@ -1056,6 +1149,7 @@ class EteeHold(pp.PickPlace):
             'slots': slot_status,
             'ft': self.last_ft,
             'touch_off_active': bool(self.touch_off._currently_valid(now)),
+            'wp3_health_caution': self.last_health_c,
         })))
 
     def _refresh_box_cache(self, now):
@@ -1100,6 +1194,8 @@ class EteeHold(pp.PickPlace):
         )
         if ok and mean6 is not None:
             self.ft_filter.tare_now(mean6)
+            _, R_tare = self.current_flange_and_R()
+            self.ft_grav.on_tare(R_tare)          # gravity comp subtracts only the change since THIS pose
             self.ft_untared_reason = ''
             offset_n = round(float(np.linalg.norm(mean6[:3])), 3)
             ev = {'event': 'ft_tare', 'ok': True, 'reason': reason_tag, 'offset_n': offset_n}
@@ -1132,18 +1228,27 @@ class EteeHold(pp.PickPlace):
             ok, _ = self.try_tare_ft(reason_tag='auto_boot', force_initial=True)
             if ok and not was_tared:
                 med = med - self.ft_filter.tare_offset
-        f_vec = med[:3].copy()
-        t_vec = med[3:].copy()
         src_frame = str(msg.header.frame_id or '')
         out_frame = src_frame or 'world'
-        # Sensor frame (+Z down along tool) -> world frame (+Z up) so GUI 3D force arrow matches physical force
+        R_wf = None
         if src_frame != 'world':
             q = self.q_now()
             if q is not None:
                 _, R_wf = fk_tcp(np.asarray(q, dtype=np.float64), self.tcp_off())
-                f_vec = R_wf @ f_vec
-                t_vec = R_wf @ t_vec
-                out_frame = 'world'
+        # Tier 2 (default OFF): remove the tool-weight change since the tare pose before any contact logic
+        if self.ft_filter.tared and src_frame != 'world':
+            med, grav_info = self.ft_grav.compensate(med, R_wf)
+        else:
+            _, grav_info = self.ft_grav.compensate(med, None)
+            if self.ft_grav.enabled:
+                grav_info['reason'] = 'untared' if not self.ft_filter.tared else 'world_frame_input'
+        f_vec = med[:3].copy()
+        t_vec = med[3:].copy()
+        # Sensor frame (+Z down along tool) -> world frame (+Z up) so GUI 3D force arrow matches physical force
+        if R_wf is not None:
+            f_vec = R_wf @ f_vec
+            t_vec = R_wf @ t_vec
+            out_frame = 'world'
         fn = float(np.linalg.norm(f_vec))
         tn = float(np.linalg.norm(t_vec))
         eff_force_limit = self.touch_off.effective_force_limit(self.force_limit_n, now)
@@ -1158,6 +1263,7 @@ class EteeHold(pp.PickPlace):
             'untared': not self.ft_filter.tared,
             'untared_reason': '' if self.ft_filter.tared else self.ft_untared_reason,
             'frame_id': out_frame, 'sensor_frame_id': src_frame,
+            'gravity_comp': grav_info,
         }
         if now - self.last_ft_pub >= 0.05:
             self.last_ft_pub = now
@@ -1774,6 +1880,8 @@ class EteeHold(pp.PickPlace):
             self.cache = {}
             print(f'  grasped {oid}: it now moves with the gripper')
             self.publish_event(event='grasped', id=oid)
+            dims = next((b[1] for b in boxes if b[0] == oid), None)
+            self.publish_held(self.held_fb.grasped(oid, time.monotonic(), tip_xyz=tip, dims_m=dims))
         else:
             print(f'  could not attach {oid}')
 
@@ -1792,6 +1900,7 @@ class EteeHold(pp.PickPlace):
         mine = [b for b in boxes if b[0] == oid]
         if not mine:
             print(f'  released {oid}')
+            self.publish_held(self.held_fb.released(time.monotonic()))
             return
         _, dims, xyz, quat = mine[0]
         new_xyz, new_q = tg.drop_pose(xyz, quat, dims, boxes, bs.Z_FLOOR + bs.Z_MARGIN, oid)
@@ -1810,6 +1919,7 @@ class EteeHold(pp.PickPlace):
         fell = xyz[2] - new_xyz[2]
         print(f'  released {oid}: dropped {fell * 100:.1f} cm onto z={new_xyz[2] - dims[2] / 2:.3f}')
         self.publish_event(event='released', id=oid, xyz=list(new_xyz), yaw=tg.yaw_of(new_q))
+        self.publish_held(self.held_fb.released(time.monotonic(), release_xyz=new_xyz, release_yaw_deg=tg.yaw_of(new_q)))
 
     def grip_events(self, msg):
         def edge(i):
@@ -1946,10 +2056,21 @@ class EteeHold(pp.PickPlace):
                         held_object=self.held,
                         lowest_z=low_z,
                     )
-                    sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
-                    self.last_env['hand_caution'] = sem_c['active']
-                    comb_scale = min(float(self.last_env.get('speed_scale', 1.0)), sem_c['speed_scale'])
-                    env_frac = max(0.10, frac * comb_scale)
+                    comb_scale = min(float(self.last_env.get('speed_scale', 1.0)),
+                                     self.combined_caution_scale(now, tcp=tcp_now, move_dir=d, frac=frac))
+                    if self.hand_cfg is None:
+                        env_frac = max(0.10, frac * comb_scale)          # legacy flat mode: unchanged
+                    else:
+                        # ramp/cbf: no 0.10 floor, it would override the hand ramp; below HAND_HOLD_FRAC = hold
+                        env_frac = frac * comb_scale
+                        if self.last_hand_c.get('hold') or env_frac < HAND_HOLD_FRAC:
+                            if self.moving():
+                                self.stop()
+                            self.last_reason = (f'hand clearance hold ({self.last_hand_c.get("clearance_m")} m)'
+                                                if self.last_hand_c.get('active') else 'speed scale ~0 (envelope)')
+                            self.publish_state(now, source, d, 0.0)
+                            continue
+                        env_frac = max(HAND_HOLD_FRAC, env_frac)
                     eff_cap = self.touch_off.effective_speed_cap(self.speed, low_z, tcp_now[:2], now)
                     if eff_cap < self.speed:
                         frac = min(env_frac, eff_cap / max(self.speed, 1e-6))
@@ -2073,6 +2194,20 @@ def main():
     ap.add_argument('--no-hand-slowdown', action='store_true', help='disable advisory speed cap when YOLOE detects human_hand')
     ap.add_argument('--reach', type=float, default=None, help='v4: forward limit in m (default 0.65)')
     ap.add_argument('--clearance-mm', type=float, default=None, help='v4: stop this far above the modelled table (default 1.5)')
+    ap.add_argument('--hand-clearance-mode', choices=('flat', 'ramp', 'cbf'), default='flat',
+                    help='hand caution: flat 0.35x (default), ramp = 35->10 cm TCP-to-hand ramp, cbf = brake only the '
+                         'approach component (needs envelope_protection PR #1 + /twin/table_calibration)')
+    ap.add_argument('--no-health-caution', action='store_true',
+                    help='Tier 2: disable the 0.40x advisory cap while /wp3_live/health reports degraded perception')
+    ap.add_argument('--health-caution-scale', type=float, default=0.40,
+                    help='Tier 2: speed scale while WP3 is degraded (clamped to 0.05..1.0)')
+    ap.add_argument('--ft-gravity-comp', action='store_true',
+                    help='Tier 2 (supervised testing only): subtract the tool-weight change since the tare pose '
+                         'from the F/T reading when the wrist tilts; needs --tool-mass-kg')
+    ap.add_argument('--tool-mass-kg', type=float, default=0.0,
+                    help='Tier 2: mass below the F/T sensor (gripper + D435i + bracket), kg')
+    ap.add_argument('--tool-com-m', type=float, nargs=3, default=None, metavar=('X', 'Y', 'Z'),
+                    help='Tier 2: tool centre of mass in the sensor frame, m')
     ap.add_argument('--no-envelope', action='store_true', help='v6: disable Airbus proximity envelope velocity scaling')
     ap.add_argument('--no-spike-filter', action='store_true', help='v6: disable 2-sample input direction spike filter')
     ap.add_argument('--force-limit-n', type=float, default=12.0, help='v6: F/T contact stop threshold in Newtons')
@@ -2106,6 +2241,11 @@ def main():
             sys.exit(2)
         confirmed = True
 
+    if args.ft_gravity_comp:
+        if not (0.0 < args.tool_mass_kg <= 10.0):
+            print('  WARNING: --ft-gravity-comp needs --tool-mass-kg in (0, 10]; compensation stays inactive')
+        else:
+            print(f'  F/T gravity compensation ON (tool {args.tool_mass_kg:.3f} kg). Supervised testing only.')
     rclpy.init()
     node = EteeHold(args)
     print('Fake hardware first. Real arm: supervisor present, E-stop in reach, --speed 0.02.')
