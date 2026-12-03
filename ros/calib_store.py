@@ -38,6 +38,7 @@ MAX_FIT_RMS_DEG = 0.5
 MAX_Z_FLOOR_RESIDUAL_MM = 4.0
 MIN_SAMPLES = 5
 MIN_ROT_SPREAD_DEG = 15.0
+MIN_TOUCH_POINTS = 3
 
 
 def _dir(base: str | os.PathLike | None) -> Path:
@@ -61,22 +62,42 @@ def validate(cfg: dict) -> tuple[bool, list[str]]:
     if m == 'manual':
         probs.append('manual transforms are never activated')
     q_ = cfg.get('quality', {}) or {}
+
+    def num(key, default):
+        # A missing, None, non-numeric or NaN quality value fails the check: `float('nan') > limit` is False, so a
+        # plain comparison would ACCEPT a NaN residual (audit E11).
+        v = q_.get(key, default)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return float('nan')
+        return v
+
+    def over(key, limit, default=99.0):
+        v = num(key, default)
+        return not (v <= limit)                  # NaN -> True (fails)
+
     if m == 'fiducial_hand_eye':
-        if int(q_.get('samples_inlier', 0)) < MIN_SAMPLES:
+        if not (num('samples_inlier', 0) >= MIN_SAMPLES):
             probs.append(f'inlier samples {q_.get("samples_inlier")} < {MIN_SAMPLES}')
-        if float(q_.get('fit_rms_mm', 99)) > MAX_FIT_RMS_MM:
+        if over('fit_rms_mm', MAX_FIT_RMS_MM):
             probs.append(f'fit rms {q_.get("fit_rms_mm")} mm > {MAX_FIT_RMS_MM}')
-        if float(q_.get('fit_rms_deg', 99)) > MAX_FIT_RMS_DEG:
+        if over('fit_rms_deg', MAX_FIT_RMS_DEG):
             probs.append(f'fit rms {q_.get("fit_rms_deg")} deg > {MAX_FIT_RMS_DEG}')
-        if float(q_.get('heldout_rms_mm', 99)) > MAX_HELDOUT_RMS_MM:
+        if over('heldout_rms_mm', MAX_HELDOUT_RMS_MM):
             probs.append(f'held-out rms {q_.get("heldout_rms_mm")} mm > {MAX_HELDOUT_RMS_MM}')
-        if float(q_.get('rot_spread_deg', 0)) < MIN_ROT_SPREAD_DEG:
+        if not (num('rot_spread_deg', 0) >= MIN_ROT_SPREAD_DEG):
             probs.append(f'rotation spread {q_.get("rot_spread_deg")} deg < {MIN_ROT_SPREAD_DEG} (poorly conditioned)')
-        if abs(float(q_.get('z_floor_residual_mm', 99))) > MAX_Z_FLOOR_RESIDUAL_MM:
+        if not (abs(num('z_floor_residual_mm', 99)) <= MAX_Z_FLOOR_RESIDUAL_MM):
             probs.append(f'|z floor residual| {q_.get("z_floor_residual_mm")} mm > {MAX_Z_FLOOR_RESIDUAL_MM}')
     elif m == 'touch_off':
-        if float(q_.get('fit_rms_mm', 99)) > 3.0 or float(q_.get('fit_max_mm', 99)) > 5.0:
+        if over('fit_rms_mm', 3.0) or over('fit_max_mm', 5.0):
             probs.append('touch-off fit exceeds rms 3 mm / max 5 mm')
+        # Two touched points always fit (the residual only checks their spacing): no redundancy to catch a bad touch
+        # or a mislabelled corner. Require 3 (planar) or 4 (3-D).
+        need = 4 if q_.get('fit') == '3-D' else MIN_TOUCH_POINTS
+        if not (num('points', 0) >= need):
+            probs.append(f'touch-off uses {q_.get("points")} points < {need} (no redundancy)')
     elif m not in ('fiducial_hand_eye', 'touch_off'):
         probs.append(f'unknown method {m!r}')
     return not probs, probs
