@@ -260,6 +260,27 @@ def _finite_float(val: Any) -> float | None:
 CALIB_ANSWER_WORDS = frozenset({'wrist', 'tripod', 'third', 'r', 'b'})
 
 
+def rc_state(session_text: str | None) -> dict[str, Any]:
+    """Backend view for the mode banner + calibration panel: run mode from twin.sh, latest calib session."""
+    mode = (os.environ.get('TWIN_MODE') or '').strip().lower()
+    manifest = {}
+    mpath = os.environ.get('TWIN_RUN_MANIFEST', '')
+    if mpath and os.path.isfile(mpath):
+        try:
+            manifest = json.load(open(mpath, encoding='utf-8'))
+        except (OSError, ValueError):
+            manifest = {}
+    if not mode:
+        mode = 'replay' if manifest.get('replay') else (manifest.get('mode') or 'unknown')
+    try:
+        session = json.loads(session_text) if session_text else None
+    except ValueError:
+        session = None
+    return {'mode': mode.upper(), 'run_id': manifest.get('run_id'), 'manifest': bool(manifest),
+            'calib_session': session,
+            'calib_session_note': None if session else 'calibration session unavailable (calib_launcher not running)'}
+
+
 def calib_wizard_message(val: Any) -> str | None:
     """What a browser may send to calib_wizard.py on /twin/calib: capture/next/ok, or 'answer:<words>' where every
     word is a camera role (corner-0 flips) or r / b (redo / back). Anything else is dropped."""
@@ -326,6 +347,13 @@ class SceneNode(Node):
         self.create_subscription(JointState, '/joint_states', self._fwd_js, 20)
         self.create_subscription(String, '/twin/table_calibration',
                                  lambda m: self._fwd_json('/twin/table_calibration', {'data': m.data}), qos_tl)
+        # RC 4 Dec: the launcher's wizard/calibration session is the single source of truth the GUI renders
+        self.calib_session_text = None
+
+        def _on_session(m):
+            self.calib_session_text = m.data
+            self._fwd_json('/twin/calib_session', {'data': m.data})
+        self.create_subscription(String, '/twin/calib_session', _on_session, qos_tl)
         for tname in (
             '/twin/state', '/twin/object_events', '/twin/events', '/twin/calib_prompt',
             '/twin/calibration_status', '/twin/ft_wrench', '/twin/ghost_trajectory',
@@ -354,7 +382,7 @@ class SceneNode(Node):
         self._fwd_json('/etee/joy', {'axes': [float(a) for a in msg.axes], 'buttons': [int(b) for b in msg.buttons]})
 
     LATCHED = ('/twin/table_calibration', '/twin/calibration_status', '/twin/record_status',
-               '/twin/gui_scene', '/twin/gui_frustums', '/twin/calib_prompt')
+               '/twin/gui_scene', '/twin/gui_frustums', '/twin/calib_prompt', '/twin/calib_session')
 
     def _fwd_json(self, topic_name: str, msg_dict: dict[str, Any]):
         text = json.dumps({'op': 'publish', 'topic': topic_name, 'msg': msg_dict})
@@ -790,6 +818,9 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(NODE.cameras.overlay(path[len('/overlay/'):-len('.json')], scene, tip))
         if path == '/health.json':
             return self.send_json(NODE.health.snapshot())
+        if path == '/rc_state.json':
+            # Mode comes from the backend (twin.sh exports TWIN_MODE / TWIN_RUN_MANIFEST), never guessed by the page.
+            return self.send_json(rc_state(NODE.calib_session_text))
         if path == '/record/start':
             return self.send_json({'recording': True, 'file': NODE.recorder.start()})
         if path == '/record/stop':

@@ -390,7 +390,8 @@ CALIB_ARGS=(--board-thickness-mm "$BOARD_THICK" --out "$ROS/wp3_table_tf.yaml")
 [ $AUTO_CALIB = 1 ] && CALIB_ARGS+=(--auto-calibrate --yes)
 spawn self_calib self_calib.log python3 fiducial_self_calib.py "${CALIB_ARGS[@]}"
 # GUI "Recalibrate" button: runs calib_wizard.py on request (typed YES / TABLE in the app); every motion still gated
-if [ $LIVE = 1 ] && [ -z "$REPLAY" ] && [ -n "$WP3_DIR" ]; then
+# RC 4 Dec: also in --sim (with --fake-cameras the wizard can be rehearsed; its motion is the simulated arm's)
+if { [ $LIVE = 1 ] || [ "$MODE" = sim ]; } && [ -z "$REPLAY" ] && [ -n "$WP3_DIR" ]; then
   spawn calib_launcher calib_launcher.log python3 calib_launcher.py --wp3 "$WP3_DIR" --log-dir "$LOGS"
 fi
 
@@ -418,6 +419,8 @@ else
   say "GUI uses built-in /ws/ros endpoint (Origin-checked, allow-listed topics)"
 fi
 cd "$HERE/gui"
+# mode banner: the backend says which mode this is (never guessed by the browser)
+export TWIN_MODE="$([ -n "$REPLAY" ] && echo replay || echo "$MODE")" TWIN_RUN_MANIFEST="$LOGS/manifest.json"
 spawn gui gui.log python3 twin_gui_server.py --bind "$BIND" --port "$GUI_PORT" --pc-port "$PC_PORT" "${ORIGINS[@]}"
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$GUI_PORT/" && break; sleep 0.5; done
 alive $HOLD_PID || die "the motion authority stopped: see $LOGS/etee_hold.log"
