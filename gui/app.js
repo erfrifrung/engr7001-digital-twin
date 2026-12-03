@@ -556,6 +556,21 @@ async function loadRcState() {
 }
 loadRcState();
 setInterval(loadRcState, 2000);
+// Export run summary: the server composes it from telemetry it already has; download both formats
+$('btn-run-summary').addEventListener('click', async () => {
+  try {
+    const j = await (await fetch('/run_summary.json', { cache: 'no-store' })).json();
+    const md = await (await fetch('/run_summary.md', { cache: 'no-store' })).text();
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    for (const [name, body, type] of [[`run_summary_${stamp}.json`, JSON.stringify(j, null, 1), 'application/json'],
+                                      [`run_summary_${stamp}.md`, md, 'text/markdown']]) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([body], { type }));
+      a.download = name; a.click();
+    }
+    toast('Run summary exported (JSON + Markdown)', 'good');
+  } catch (e) { toast('Run summary export failed: ' + e, 'bad'); }
+});
 
 function captureCalib() {
   if (!topics.calib || !calib) return;
