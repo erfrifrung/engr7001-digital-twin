@@ -45,6 +45,15 @@ cd ~/twin_orch_work_20261201/twin_rc/ros && python3 -m pytest -q test_depth_obje
 - `rc_evidence/section1/old_code_739d23a.txt` — the new regression tests run against `739d23a`'s `ros/`: **3 failed** (leak filter stays empty; stamped wrist lookup returns None; no counters).
 - `rc_evidence/section1/new_code.txt` — RC: **16 passed** (3 new + 13 from PR #4's `test_depth_tier1.py`).
 
+### 2 Dec stuck wizard — root cause (logs read in place, `runs/20261202_195535_real`)
+
+README hypothesis ("home move happened, operator never pressed Continue") is **partly confirmed, and there is also a code defect**:
+1. `calib_launcher.log`: `RECALIB_STARTED` 1796241701.30 (20:01:41), mode `full`, ref `wp3_board_20261201_131549`.
+2. Home move happened: `arm.log` plan request 1796241705.65 → `xarm6_traj_controller: Goal reached, success!` 1796241706.65 (~5 s after start). The wizard printed no `gated go_home did not complete` warning.
+3. No Continue ever reached the wizard: its log (6 lines) ends at `Then continue.`; any Continue would have printed `Measuring the board ...` next. The GUI server does not log `/twin/calib` and the GUI session JSONL only has `sample` rows, so a click is not recorded either way.
+4. Operator was not aware the wizard was waiting: 1796241770–1800 (20:02:50–20:03:20) `arm.log` shows 9 trajectory goals, each cancelled, and 31 Cartesian-path requests (jogging), while the wizard still sat at step 1 of 2.
+5. Code defect (739d23a `ros/calib_wizard.py` L140–149, L101–104): the prompt with its **Continue** button is published *before* the blocking `go_home_gated()`, and `wait()` starts with `capture.clear()`. A Continue pressed during the home move is **silently discarded**, and the prompt never changes after the move ends (it still says "The arm goes to its home pose now"). From the logs, I can't tell whether the operator pressed during those ~5 s or never pressed; either way the UI gave no signal of what it was waiting for.
+
 ## Tomorrow / hardware
 
 - (filled in as sections complete)
