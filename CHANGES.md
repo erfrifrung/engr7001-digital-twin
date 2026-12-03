@@ -1,5 +1,10 @@
 # digital_twin_v5: GUI + Safety + WP3 V4 (v8.2-merged-v6.1)
 
+## v8.4 (2 Dec) — YOLOE mask outlines in camera tiles + calibration-board pre-flight reminder
+- **Mask outlines:** WP3 (`engr7001-perception` `semantic_contours.py`) now adds `semantic_masks` to `/wp3_live/gpu_detections`: one 16-vertex polygon per YOLOE mask, in that camera's native pixels. `gui/semantic_overlay.py` rescales them per GUI camera and `/overlay/<cam>.json` returns them as `masks`; `cameras.js` draws them translucent and class-coloured (new **Masks** toggle beside **Boxes**). They need no calibration, so they show even before TF/camera_info is ready. Older WP3 builds without `semantic_masks` simply draw none.
+- **Board guard:** `BoardGuard` (debounced: seen ≥ 1 s at ≥ 0.60 confidence, cleared after 3 s unseen) flags the 8x6 checkerboard on the table from the 3D footprint, the fused YOLOE class or a YOLOE mask. With the real arm (`twin.sh --real` → `twin_gui_server.py --real`, or `/twin/motion_authority.real`) it shows an amber status-card warning plus a toast when it appears and again when the arm becomes armed; in sim it is a quiet note; while calibrating (`--calibrate`, `--auto-calibrate`, or an active touch-off lease) it stays silent. Advisory only: it never blocks, slows or arms the robot. Also at `/board_guard.json`.
+- Tests: `python3 -m pytest -q gui/test_semantic_overlay.py` (pure Python, no ROS).
+
 ## v8.2-merged-v6.1 (2 Dec) — 3-Way Merge of v6.1 Safety/Calibration/Offline GUI × Hazem v8.1
 - **Merged base:** Hazem `v8.1` (`digital_twin_v5/` layout, `etee_hold.py` teleop spine with twist/tilt/joint-jog and pre-flip partial paths, `gui/` UX, `cameras.js`, `extras.js`, `sounds.js`, `twin_media.py`, `depth_objects.py`, `fake_cameras.py`, `calib_wizard.py`) unified with `v6.1` modular safety, calibration, server, and GPU perception subsystems.
 - **4a.1 Idempotent Motion-Gate RPC:** `MotionGate` tracks bounded (`256`) `OrderedDict` request-ID state with payload digests, emits `received` before MoveIt planning, re-publishes cached outcomes on identical retries (never rejecting slow >1.5 s plans as `duplicate_request_id`), and emits `completed`/`aborted`.

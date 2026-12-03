@@ -245,6 +245,7 @@
   <section class="card right">
     <h3>Twin status</h3>
     <div class="state-banner" id="banner">Not connected</div>
+    <div class="board-guard hidden" id="board-guard" role="status" aria-live="polite"></div>
     <div class="grid3">
       <div class="metric"><span>X fwd</span><b id="m-x">–</b><i>mm</i></div>
       <div class="metric"><span>Y left</span><b id="m-y">–</b><i>mm</i></div>
@@ -310,6 +311,7 @@
     <header>
       <b>Cameras</b><span id="cam-label"></span>
       <button id="cam-boxes" class="on" title="Draw the twin's blocks on the video">Boxes</button>
+      <button id="cam-masks" class="on" title="Draw what YOLOE sees (mask outlines, coloured by class)">Masks</button>
       <button id="cam-expand" title="Bigger / smaller">⤢</button>
       <button id="cam-close" title="Hide the cameras">✕</button>
     </header>

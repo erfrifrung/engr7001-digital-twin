@@ -235,6 +235,26 @@ function subscribeAll() {
       toast('Human hand in workspace — speed capped to 35%', 'warn');
     }
   });
+  // Pre-flight reminder: the calibration checkerboard is still on the table (computed by the GUI server's BoardGuard)
+  let lastBoard = { level: 'off', armed: false };
+  makeTopic('/twin/board_guard', 'std_msgs/msg/String').subscribe((m) => {
+    let b;
+    try { b = JSON.parse(m.data); } catch { return; }
+    const el = $('board-guard');
+    const show = b.level === 'warn' || b.level === 'info';
+    el.classList.toggle('hidden', !show);
+    el.classList.toggle('warn', b.level === 'warn');
+    el.textContent = show ? `${b.level === 'warn' ? '⚠ ' : ''}${b.message}` : '';
+    el.title = show ? `seen by ${b.source || 'perception'}${b.camera_role ? ` (${b.camera_role})` : ''}, ${Math.round((b.confidence || 0) * 100)}%` : '';
+    // speak up when the warning appears, and again when the real arm becomes armed with the board still there
+    if (b.level === 'warn' && (lastBoard.level !== 'warn' || (b.armed && !lastBoard.armed))) {
+      toast(b.armed ? 'Real arm armed with the calibration board on the table: remove it before stacking' : b.message, 'warn');
+      log(`<b>Board</b> ${b.message}`);
+    } else if (b.level === 'off' && lastBoard.level === 'warn') {
+      log('<b>Board</b> calibration board no longer seen');
+    }
+    lastBoard = b;
+  });
   makeTopic('/wp3_live/object_boundaries', 'std_msgs/msg/String').subscribe((m) => {
     if (view) view.setBoundaries(JSON.parse(m.data));
   });
