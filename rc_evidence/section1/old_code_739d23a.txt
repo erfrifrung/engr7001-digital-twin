@@ -1,0 +1,15 @@
+        t, _ = node.lookup('wrist_color_optical_frame', TimeMsg(sec=5, nanosec=0), use_stamp=True)
+        assert t is None
+>       assert node.silent_failures == {'gpu_dets': 1, 'wrist_tf': 1}
+E       AttributeError: 'DepthObjects' object has no attribute 'silent_failures'
+
+test_depth_objects_regressions.py:94: AttributeError
+---------------------------- Captured stdout setup -----------------------------
+depth objects: vectorized heightmap + Trap T2 wrist gate + FK self-mask. Ctrl+C to stop.
+---------------------------- Captured stderr setup -----------------------------
+[INFO] [1796311513.891401145] [depth_objects]: [status] NO DEPTH CAMERAS FOUND | 0k points on table, table z=-8.0 mm, 0 objects
+=========================== short test summary info ============================
+FAILED test_depth_objects_regressions.py::test_gpu_dets_fill_gripper_leak_filter
+FAILED test_depth_objects_regressions.py::test_stamped_wrist_lookup_returns_transform
+FAILED test_depth_objects_regressions.py::test_failures_are_counted_not_silent
+3 failed in 1.81s

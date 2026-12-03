@@ -576,6 +576,9 @@ def main():
             self._gripper_leak_xy: list[tuple[float, float]] = []
             self._gripper_leak_t = 0.0
             self._gpu_dets_err_t = 0.0
+            # RC 4 Dec: failures on these two traced paths are counted and shown in the [status] line.
+            self.silent_failures = {'gpu_dets': 0, 'wrist_tf': 0}
+            self._wrist_tf_err_t = 0.0
             self._calib_dynamic_wrist = False
             self.create_subscription(String, '/wp3_live/gpu_detections', self._on_gpu_dets, 5)
             self.create_subscription(JointState, '/joint_states', self.on_js, 20)
@@ -596,8 +599,9 @@ def main():
                     payload, quat_to_R((ro.x, ro.y, ro.z, ro.w)), (tr.x, tr.y, tr.z))
                 self._gripper_leak_t = time.monotonic()
             except Exception as e:                               # noqa: BLE001
+                self.silent_failures['gpu_dets'] += 1
                 now = time.monotonic()
-                if now - self._gpu_dets_err_t > 5.0:             # was a silent `pass` (hid a NameError)
+                if now - self._gpu_dets_err_t > 5.0:            # was a silent `pass` (hid a NameError)
                     self._gpu_dets_err_t = now
                     self.get_logger().warning(f'gpu_detections ignored: {type(e).__name__}: {e}')
 
@@ -730,13 +734,22 @@ def main():
             if 'depth' in frame:
                 tries.append(frame.replace('depth', 'color'))
             q_time = Time.from_msg(stamp) if (use_stamp and stamp is not None) else Time()
+            last = None
             for f in tries:
                 try:
                     if use_stamp and stamp is not None:
                         return self.tf.lookup_transform(bs.FRAME, f, q_time, timeout=tf_timeout(0.05)), f
                     return self.tf.lookup_transform(bs.FRAME, f, Time()), f
-                except Exception:
+                except Exception as e:                           # noqa: BLE001
+                    last = e
                     continue
+            if use_stamp and stamp is not None:                  # stamped (wrist) path: count + throttled warning
+                self.silent_failures['wrist_tf'] += 1
+                now = time.monotonic()
+                if now - self._wrist_tf_err_t > 5.0:
+                    self._wrist_tf_err_t = now
+                    self.get_logger().warning(f'stamped TF {bs.FRAME} <- {frame} failed '
+                                              f'({self.silent_failures["wrist_tf"]} total): {type(last).__name__}: {last}')
             return None, None
 
         def collect_frames(self):
@@ -810,7 +823,9 @@ def main():
         def report(self):
             cams = '; '.join(f'{k}: {v}' for k, v in sorted(self.status.items())) or 'NO DEPTH CAMERAS FOUND'
             self.get_logger().info(f'[status] {cams} | {self.n_points // 1000}k points on table, '
-                                   f'table z={self.z_table * 1000:+.1f} mm, {self.n_objects} objects')
+                                   f'table z={self.z_table * 1000:+.1f} mm, {self.n_objects} objects | '
+                                   f'failures gpu_dets={self.silent_failures["gpu_dets"]} '
+                                   f'wrist_tf={self.silent_failures["wrist_tf"]}')
 
         def step(self):
             self.startup_cleanup()
