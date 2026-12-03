@@ -1,0 +1,9 @@
+pred=/mnt/c/Users/CEX/Downloads/lab_data_20261202/runs/20261202_190516_real/wp3_live/live_predictions.jsonl.gz ref_publish_ns=1796238412801222861 scored_window=[+10.0s, +12.0s]
+trial     block      xy mm    z mm    yaw°   age ms  state / note
+S1        B01          0.6     0.0     7.2    183.5  MEASURED
+S1        B02          0.2     0.3     0.0    183.5  MEASURED
+SUMMARY trials=1 matched=2 misses=0 duplicates=0
+  xy_err_mm    median=0.399  p95=0.547  n=2
+  z_err_mm     median=0.16  p95=0.286  n=2
+  yaw_err_deg  median=3.622  p95=6.881  n=2
+  pose_age_ms  median=183.5  p95=183.5  n=2

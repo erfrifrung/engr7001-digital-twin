@@ -364,7 +364,9 @@ if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] 
   [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ] && \
     WP3_ARGS+=(--config "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json")
   if [ -n "$REPLAY" ]; then
-    spawn bag_replay bag_replay.log ros2 bag play "$REPLAY" --loop --clock 100
+    # The bag holds the REAL arm's /joint_states and /tf; they would fight the simulated arm, so they are
+    # never replayed (/tf_static, cameras and IMU still are).
+    spawn bag_replay bag_replay.log ros2 bag play "$REPLAY" --loop --clock 100 --exclude-topics /joint_states /tf
     WP3_ARGS+=(--calibration-check off)
   fi
   if ros2 topic list 2>/dev/null | grep -q '^/wp3_live/health$'; then
