@@ -66,6 +66,7 @@ import intent_preview as ipv
 import motion_gate as mg
 import pick_place_sim as pp
 import twin_grasp as tg
+from semantic_caution_hold import DEFAULT_HOLD_S, SemanticCautionHold
 from envelope_protection import (
     DRIVE_CLOSED,
     EnvelopeConfig,
@@ -368,6 +369,7 @@ class EteeHold(pp.PickPlace):
         self.hand_slowdown_on = not getattr(args, 'no_hand_slowdown', False)
         self._last_gpu_dets = None
         self._last_gpu_dets_t = 0.0
+        self.hand_caution = SemanticCautionHold(hold_s=getattr(args, 'hand_caution_hold_s', DEFAULT_HOLD_S))
         self.create_subscription(String, '/wp3_live/gpu_detections', self.on_gpu_detections, 5)
 
         self._scene_cache_t = 0.0
@@ -1027,7 +1029,7 @@ class EteeHold(pp.PickPlace):
                 lowest_z=low_z,
             )
             self.last_env['spike_rejects'] = self.input_filter.rejects
-            sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
+            sem_c = self.hand_caution.update(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
             self.last_env['hand_caution'] = sem_c['active']
             if sem_c['active']:
                 self.last_env['speed_scale'] = round(min(float(self.last_env.get('speed_scale', 1.0)), sem_c['speed_scale']), 3)
@@ -1946,7 +1948,7 @@ class EteeHold(pp.PickPlace):
                         held_object=self.held,
                         lowest_z=low_z,
                     )
-                    sem_c = evaluate_semantic_caution(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
+                    sem_c = self.hand_caution.update(self._last_gpu_dets, now, self._last_gpu_dets_t, enabled=self.hand_slowdown_on)
                     self.last_env['hand_caution'] = sem_c['active']
                     comb_scale = min(float(self.last_env.get('speed_scale', 1.0)), sem_c['speed_scale'])
                     env_frac = max(0.10, frac * comb_scale)
@@ -2071,6 +2073,8 @@ def main():
     ap.add_argument('--analog', action='store_true', help='speed follows how hard you push (3 levels)')
     ap.add_argument('--no-auto-grasp', action='store_true', help='v4: do not attach objects when the gripper closes')
     ap.add_argument('--no-hand-slowdown', action='store_true', help='disable advisory speed cap when YOLOE detects human_hand')
+    ap.add_argument('--hand-caution-hold-s', type=float, default=DEFAULT_HOLD_S,
+                    help='keep the YOLOE hand speed cap for this long after the last hand detection (0 = old memoryless behaviour)')
     ap.add_argument('--reach', type=float, default=None, help='v4: forward limit in m (default 0.65)')
     ap.add_argument('--clearance-mm', type=float, default=None, help='v4: stop this far above the modelled table (default 1.5)')
     ap.add_argument('--no-envelope', action='store_true', help='v6: disable Airbus proximity envelope velocity scaling')
