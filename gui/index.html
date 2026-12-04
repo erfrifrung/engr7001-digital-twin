@@ -42,6 +42,8 @@
   </div>
 </div>
 
+<div class="mode-banner mode-unknown" id="mode-banner" role="status" aria-live="polite">MODE: …</div>
+<div class="rc-session" id="rc-session" role="region" aria-label="Calibration session" aria-live="polite">Calibration session: loading…</div>
 <header class="topbar">
   <div class="brand" id="brand" title="Back to the title screen">xArm <b>Digital Twin</b></div>
   <nav class="modes" role="tablist" aria-label="Control mode">
@@ -50,6 +52,7 @@
   </nav>
   <div class="tools">
     <button id="btn-layers" class="tool" title="Perception &amp; Autonomy Layers (L)">Layers</button>
+    <button id="btn-run-summary" class="tool" title="Export run summary: commits, mode, active fits, camera health, fallback transitions (JSON + Markdown)">Export summary</button>
     <button id="btn-recalib" class="tool" title="Guided recalibration: cameras + table (or table only), without restarting the twin">Recalibrate</button>
     <button id="rec" class="tool rec" title="Record session for instant GUI replay (twin_media)"><i></i><span>Rec</span></button>
     <button id="replay-open" class="tool icon" title="Replay a recorded session"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/><path d="M10 9l5 3-5 3z" class="fill"/></svg></button>

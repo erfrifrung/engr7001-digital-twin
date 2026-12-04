@@ -251,3 +251,46 @@ def scene_id(ns, marker_id):
     safe = ''.join(ch if ch.isalnum() or ch == '_' else '_' for ch in (ns or 'block'))
     prefix = '' if safe.startswith('wp3_') else 'wp3_'
     return f'{prefix}{safe}_{int(marker_id)}'
+
+
+def pose_age_ms(payload, now_ns):
+    """Age of the primary observation, if its timestamp agrees with the ROS clock.
+
+    The producer stamps publication from its ROS clock. Gross offsets, missing
+    exposure stamps and out-of-order clocks make age unavailable. The check
+    cannot detect a small systematic camera offset on an otherwise valid clock.
+    """
+    observed = payload.get('observation_stamp_ns')
+    published = payload.get('publish_stamp_ns')
+    if type(observed) is not int or type(published) is not int:
+        return None
+    if not 0 < observed <= published <= now_ns:
+        return None
+    age_ms = (now_ns - observed) / 1e6
+    return age_ms if age_ms <= 60_000.0 else None
+
+
+def track_box(track, fallback_dims_mm):
+    """Return dimensions and table-frame centre for a physical block."""
+    pose = track.get('pose_table_m')
+    if not isinstance(pose, (list, tuple)) or len(pose) != 3:
+        return None
+    try:
+        centre = tuple(map(float, pose))
+        if not all(math.isfinite(v) for v in centre):
+            return None
+        if track.get('height_source') == 'configured_prior':
+            height = float(track['height_mm']) / 1000.0
+        else:
+            height = 2.0 * (float(track['z_top_table_rel_m']) - centre[2])
+        if not math.isfinite(height) or not 0.003 <= height <= 0.4:
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+    dims = track.get('dims_mm')
+    measured = (track.get('dims_source', 'measured') == 'measured'
+                and isinstance(dims, (list, tuple)) and len(dims) == 2
+                and all(type(v) in (int, float) and 3.0 <= v <= 400.0 for v in dims))
+    length, width = sorted(dims if measured else fallback_dims_mm, reverse=True)
+    return (length / 1000.0, width / 1000.0, height), centre, measured

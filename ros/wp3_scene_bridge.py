@@ -21,10 +21,12 @@ interface decision; this bridge only shows them.
 """
 import argparse
 import json
+import math
 import time
 
 import numpy as np
 import rclpy
+from rclpy.utilities import remove_ros_args
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import CollisionObject, ObjectColor, PlanningScene, PlanningSceneComponents
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
@@ -37,7 +39,9 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
 import build_scene as bs
-from wp3_link import BlockTracker, matrix_from_quat, quat_from_matrix, rotz_quat, scene_id
+from wp3_link import (
+    BlockTracker, matrix_from_quat, pose_age_ms, quat_from_matrix, rotz_quat, scene_id, track_box,
+)
 
 TOPIC = '/wp3_live/markers'
 SCENE_TOPIC = '/wp3_live/scene_observation'
@@ -46,6 +50,7 @@ LIVE = (0.95, 0.55, 0.10, 1.0)      # orange: currently seen by WP3
 STALE = (0.55, 0.55, 0.55, 0.35)    # faded grey: last known pose, not currently seen
 FINGER_LINKS = ['left_outer_knuckle', 'left_inner_knuckle', 'left_finger',
                 'right_outer_knuckle', 'right_inner_knuckle', 'right_finger', 'link_tcp']
+
 
 
 class WP3SceneBridge(Node):
@@ -59,7 +64,10 @@ class WP3SceneBridge(Node):
         self.get_scene = self.create_client(GetPlanningScene, '/get_planning_scene')
         self.apply_scene = self.create_client(ApplyPlanningScene, '/apply_planning_scene')
         qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
+        self.pose_age_pub = None
+        self.last_pose_age_ms = None
         if args.use_scene_json:
+            self.pose_age_pub = self.create_publisher(String, '/twin/wp3_pose_age', qos)
             self.create_subscription(String, args.scene_topic, self.on_scene_json, qos)
             self.get_logger().info(f'listening on {args.scene_topic} (JSON contract); blocks go into frame "{self.frame}"')
         else:
@@ -181,12 +189,35 @@ class WP3SceneBridge(Node):
         except Exception as e:
             self.warn('json', f'invalid JSON on {self.args.scene_topic}: {e}')
             return
+        if not isinstance(payload, dict):
+            self.warn('json', 'WP3 scene must be a JSON object')
+            return
+        now_ns = self.get_clock().now().nanoseconds if hasattr(self, 'get_clock') else time.time_ns()
+        self.last_pose_age_ms = pose_age_ms(payload, now_ns)
         status = payload.get('status', 'ok')
+        age_pub = getattr(self, 'pose_age_pub', None)
+        if age_pub is not None:
+            age_pub.publish(String(data=json.dumps({
+                'epoch_id': payload.get('epoch_id'),
+                'status': status,
+                'observation_stamp_ns': payload.get('observation_stamp_ns'),
+                'publish_stamp_ns': payload.get('publish_stamp_ns'),
+                'receipt_stamp_ns': now_ns,
+                'pose_age_at_receipt_ms': self.last_pose_age_ms,
+            })))
         if status != 'ok':
             # uncalibrated / no_valid_stream / no_plane / camera_moved / roi_empty: nothing in this message is
             # usable, and it is not evidence that blocks left. Keep the last known scene; it ages to STALE.
             self.warn('status', f'WP3 status "{status}" (calibration_epoch={payload.get("calibration_epoch")}): '
                                 f'scene not updated')
+            return
+        if self.last_pose_age_ms is None:
+            self.warn('clock', 'WP3 pose age unavailable: missing or inconsistent camera/publication/receipt stamps; '
+                               'check the camera clock, ROS clock and replay time configuration')
+        lim = float(getattr(self.args, 'max_pose_age_ms', 0.0) or 0.0)
+        if lim > 0 and self.last_pose_age_ms is not None and self.last_pose_age_ms > lim:
+            # P0: a late snapshot is not evidence; keep the last scene, it ages to STALE (same as status != ok)
+            self.warn('age', f'WP3 snapshot {self.last_pose_age_ms:.0f} ms old > {lim:.0f} ms: scene not updated')
             return
         ep = payload.get('calibration_epoch')
         if ep:
@@ -213,14 +244,16 @@ class WP3SceneBridge(Node):
                 continue
             tid = tr.get('track_id', 0)
             key = scene_id('wp3_blocks', tid)
-            pose_tbl = tr.get('pose_table_m')
-            if not pose_tbl or len(pose_tbl) != 3:
+            fallback = getattr(self.args, 'fallback_dims_mm', (140.0, 140.0))
+            box = track_box(tr, fallback)
+            if box is None:
+                self.warn('geometry', f'track {tid}: invalid centre or thickness, keeping any prior obstacle')
                 continue
-            dims_mm = tr.get('dims_mm', (75.0, 25.0))
-            height_m = 2.0 * max(0.005, float(tr.get('z_top_table_rel_m', 0.015)) - float(pose_tbl[2]))
-            dims = (max(dims_mm[0], dims_mm[1]) / 1000.0, min(dims_mm[0], dims_mm[1]) / 1000.0, height_m)
+            dims, centre, measured = box
+            if not measured:
+                self.warn('dims', f'track {tid}: no measured footprint, using {fallback} mm collision fallback')
             p = Pose()
-            p.position.x, p.position.y, p.position.z = map(float, pose_tbl)
+            p.position.x, p.position.y, p.position.z = centre
             qx, qy, qz, qw = rotz_quat(float(tr.get('yaw_rad', 0.0)))
             p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = qx, qy, qz, qw
             w = self.to_world(frame_id, p)
@@ -317,6 +350,10 @@ def main():
                          'collision world: an identity-ambiguous block is still a physical obstacle. Use it only '
                          'for a separate WP5 target view.')
     ap.add_argument('--ns', nargs='*', default=list(DEFAULT_NS), help='only these marker namespaces are blocks (excludes wp3_ambiguous by default)')
+    ap.add_argument('--fallback-dims-mm', type=float, nargs=2, default=[140.0, 140.0],
+                    help='P0 v2: conservative footprint (mm) used ONLY when a track has no valid measured dims')
+    ap.add_argument('--max-pose-age-ms', type=float, default=0.0,
+                    help='P0: ignore WP3 snapshots older than this (ms, camera exposure to receipt); 0 = off')
     ap.add_argument('--stale-after', type=float, default=2.0, help='s unseen before a block is greyed out')
     ap.add_argument('--remove-after', type=float, default=None, help='s unseen before a block is removed')
     ap.add_argument('--no-finger-contact', action='store_true', help='v4: do not let the fingers touch perceived blocks')
@@ -329,7 +366,13 @@ def main():
     ap.add_argument('--rate', type=float, default=5.0, help='Hz, planning-scene update rate')
     ap.add_argument('--remove-demo-block', action='store_true')
     ap.add_argument('--clear-depth-objects', action='store_true', help='remove stale obj_* depth boxes on startup')
-    args = ap.parse_args()
+    args = ap.parse_args(remove_ros_args()[1:])
+    if not math.isfinite(args.max_pose_age_ms) or args.max_pose_age_ms < 0:
+        ap.error('--max-pose-age-ms must be finite and non-negative')
+    if args.max_pose_age_ms and not args.use_scene_json:
+        ap.error('--max-pose-age-ms requires --use-scene-json')
+    if not all(3.0 <= dim <= 400.0 for dim in args.fallback_dims_mm):
+        ap.error('--fallback-dims-mm must be between 3 and 400 mm')
     rclpy.init()
     node = WP3SceneBridge(args)
     period = 1.0 / args.rate

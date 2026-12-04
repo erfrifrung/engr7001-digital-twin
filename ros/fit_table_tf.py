@@ -60,6 +60,9 @@ def main():
     ap.add_argument('--parent', default='world')
     ap.add_argument('--child', default='jenga_table')
     ap.add_argument('--out', default=OUT)
+    ap.add_argument('--accept-yaw-flip', action='store_true',
+                    help='activate even if the fit is turned more than 90 deg from the active calibration (only after '
+                         'checking the corner labels on the overlay PNG: a reversed corner order fits just as well)')
     ap.add_argument('--cross-check-only', action='store_true',
                     help='v6: compare against the active self-calibration instead of activating the touch-off result')
     args = ap.parse_args()
@@ -97,6 +100,17 @@ def main():
             dyaw = (cand['yaw_deg'] - float(act.get('yaw_deg', 0.0)) + 180) % 360 - 180
             print(f'cross-check vs active epoch {act.get("calibration_epoch")}: {dt:.1f} mm, {dyaw:+.2f} deg')
         return
+    # The 8x6 board is 180-deg symmetric: touching corner 47 where the overlay says 0 (and so on) gives the SAME
+    # residuals and a table frame turned 180 deg (audit E1). RMS cannot catch it; the previous calibration can.
+    act = calib_store.load(calib_store.Path(base) / calib_store.ACTIVE)
+    if act and 'yaw_deg' in act:
+        dyaw = (cand['yaw_deg'] - float(act['yaw_deg']) + 180) % 360 - 180
+        if abs(dyaw) > 90.0 and not args.accept_yaw_flip:
+            print(f'NOT ACTIVATED: yaw {cand["yaw_deg"]:.1f} deg is {dyaw:+.1f} deg from the active epoch '
+                  f'{act.get("calibration_epoch")} ({float(act["yaw_deg"]):.1f} deg). Most likely the corner labels are '
+                  f'reversed (0<->47, 7<->40). Check the overlay PNG; re-run with --accept-yaw-flip only if the table '
+                  f'really was turned.')
+            sys.exit(1)
     okA, msg, ep = calib_store.activate(base)
     print(('ACTIVATED: ' if okA else 'NOT ACTIVATED: ') + msg)
     if okA:

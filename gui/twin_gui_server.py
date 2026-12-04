@@ -260,6 +260,103 @@ def _finite_float(val: Any) -> float | None:
 CALIB_ANSWER_WORDS = frozenset({'wrist', 'tripod', 'third', 'r', 'b'})
 
 
+def rc_state(session_text: str | None) -> dict[str, Any]:
+    """Backend view for the mode banner + calibration panel: run mode from twin.sh, latest calib session."""
+    mode = (os.environ.get('TWIN_MODE') or '').strip().lower()
+    manifest = {}
+    mpath = os.environ.get('TWIN_RUN_MANIFEST', '')
+    if mpath and os.path.isfile(mpath):
+        try:
+            manifest = json.load(open(mpath, encoding='utf-8'))
+        except (OSError, ValueError):
+            manifest = {}
+    if not mode:
+        mode = 'replay' if manifest.get('replay') else (manifest.get('mode') or 'unknown')
+    try:
+        session = json.loads(session_text) if session_text else None
+    except ValueError:
+        session = None
+    return {'mode': mode.upper(), 'run_id': manifest.get('run_id'), 'manifest': bool(manifest),
+            'calib_session': session,
+            'calib_session_note': None if session else 'calibration session unavailable (calib_launcher not running)'}
+
+
+def note_wp3_health(node, data) -> None:
+    """Keep the last WP3 health (camera health) and every fallback/primary/epoch change, for the run summary."""
+    try:
+        d = json.loads(data) if isinstance(data, str) else None
+    except ValueError:
+        return
+    if not isinstance(d, dict):
+        return
+    node.rc_wp3_health = {'t_wall': time.time(), 'camera_health': d.get('camera_health'),
+                          'calibration_epoch': d.get('calibration_epoch'), 'status': d.get('status')}
+    key = (d.get('fallback_mode'), d.get('primary_role'), d.get('calibration_epoch'))
+    tr = node.__dict__.setdefault('rc_transitions', [])
+    if not tr or tr[-1]['key'] != list(key):
+        tr.append({'t_wall': round(time.time(), 3), 'key': list(key), 'fallback_mode': key[0], 'primary_role': key[1],
+                   'calibration_epoch': key[2]})
+        del tr[:-200]
+
+
+def run_summary(node) -> dict[str, Any]:
+    """Compact run summary from telemetry the server already has (manifest, calib session, WP3 health, health)."""
+    st = rc_state(getattr(node, 'calib_session_text', None))
+    manifest = {}
+    mp = os.environ.get('TWIN_RUN_MANIFEST', '')
+    if mp and os.path.isfile(mp):
+        try:
+            manifest = json.load(open(mp, encoding='utf-8'))
+        except (OSError, ValueError):
+            pass
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        import subprocess
+        twin_commit = subprocess.run(['git', '-C', here, 'rev-parse', '--short', 'HEAD'], capture_output=True,
+                                     text=True, timeout=3).stdout.strip() or None
+    except Exception:                                      # noqa: BLE001
+        twin_commit = None
+    sess = st.get('calib_session') or {}
+    wh = getattr(node, 'rc_wp3_health', None) or {}
+    return {
+        'schema': 'twin_run_summary_v1', 'generated_wall': round(time.time(), 3),
+        'commits': {'twin': twin_commit, 'wp3': manifest.get('wp3_commit'), 'wp3_branch': manifest.get('wp3_branch')},
+        'mode': st['mode'], 'run_id': manifest.get('run_id'), 'ros_domain_id': manifest.get('ros_domain_id'),
+        'perception': manifest.get('perception'), 'gpu_mode': manifest.get('gpu_mode'),
+        'active_fits': sess.get('fits') or 'calibration session unavailable',
+        'calibration_session': {k: sess.get(k) for k in ('state', 'run_id', 'step', 'n_steps', 'waiting_for',
+                                                         'started', 'updated', 'history')} if sess else None,
+        'camera_health': wh.get('camera_health') if wh else 'WP3 health not received',
+        'wp3_calibration_epoch': wh.get('calibration_epoch'),
+        'fallback_transitions': getattr(node, 'rc_transitions', []),
+        'twin_health': node.health.snapshot() if getattr(node, 'health', None) else None,
+    }
+
+
+def run_summary_markdown(s: dict[str, Any]) -> str:
+    fits = s['active_fits'] if isinstance(s['active_fits'], dict) else {}
+    lines = [f"# Run summary {s.get('run_id') or ''}", '',
+             f"- Mode: **{s['mode']}**, domain {s.get('ros_domain_id')}, perception {s.get('perception')}, gpu {s.get('gpu_mode')}",
+             f"- Commits: twin `{s['commits']['twin']}`, WP3 `{s['commits']['wp3']}` ({s['commits']['wp3_branch']})"]
+    for k in ('camera', 'table'):
+        f = fits.get(k) or {}
+        lines.append(f"- {k} fit: {f.get('name') or f.get('file') or 'none'}; ack: {f.get('ack', 'unavailable')}"
+                     + (' — **MANUAL TABLE**' if f.get('manual') else ''))
+    cs = s.get('calibration_session') or {}
+    lines.append(f"- Calibration session: {cs.get('state')} (run {cs.get('run_id')}, step {cs.get('step')}/{cs.get('n_steps')})")
+    lines.append(f"- WP3 calibration_epoch: {s.get('wp3_calibration_epoch')}")
+    ch = s.get('camera_health')
+    if isinstance(ch, dict):
+        lines.append('- Camera health: ' + ', '.join(f"{r}={(v or {}).get('status')}" for r, v in ch.items()))
+    else:
+        lines.append(f'- Camera health: {ch}')
+    lines.append(f"- Fallback/primary/epoch transitions: {len(s['fallback_transitions'])}")
+    for t in s['fallback_transitions'][-10:]:
+        lines.append(f"  - {time.strftime('%H:%M:%S', time.localtime(t['t_wall']))} fallback={t['fallback_mode']} "
+                     f"primary={t['primary_role']} epoch={t['calibration_epoch']}")
+    return '\n'.join(lines) + '\n'
+
+
 def calib_wizard_message(val: Any) -> str | None:
     """What a browser may send to calib_wizard.py on /twin/calib: capture/next/ok, or 'answer:<words>' where every
     word is a camera role (corner-0 flips) or r / b (redo / back). Anything else is dropped."""
@@ -326,6 +423,13 @@ class SceneNode(Node):
         self.create_subscription(JointState, '/joint_states', self._fwd_js, 20)
         self.create_subscription(String, '/twin/table_calibration',
                                  lambda m: self._fwd_json('/twin/table_calibration', {'data': m.data}), qos_tl)
+        # RC 4 Dec: the launcher's wizard/calibration session is the single source of truth the GUI renders
+        self.calib_session_text = None
+
+        def _on_session(m):
+            self.calib_session_text = m.data
+            self._fwd_json('/twin/calib_session', {'data': m.data})
+        self.create_subscription(String, '/twin/calib_session', _on_session, qos_tl)
         for tname in (
             '/twin/state', '/twin/object_events', '/twin/events', '/twin/calib_prompt',
             '/twin/calibration_status', '/twin/ft_wrench', '/twin/ghost_trajectory',
@@ -354,10 +458,12 @@ class SceneNode(Node):
         self._fwd_json('/etee/joy', {'axes': [float(a) for a in msg.axes], 'buttons': [int(b) for b in msg.buttons]})
 
     LATCHED = ('/twin/table_calibration', '/twin/calibration_status', '/twin/record_status',
-               '/twin/gui_scene', '/twin/gui_frustums', '/twin/calib_prompt')
+               '/twin/gui_scene', '/twin/gui_frustums', '/twin/calib_prompt', '/twin/calib_session')
 
     def _fwd_json(self, topic_name: str, msg_dict: dict[str, Any]):
         text = json.dumps({'op': 'publish', 'topic': topic_name, 'msg': msg_dict})
+        if topic_name == '/wp3_live/health':
+            note_wp3_health(self, msg_dict.get('data'))
         if topic_name in self.LATCHED:
             self._latched[topic_name] = text
         if self.ros_hub.count() == 0:
@@ -790,6 +896,20 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(NODE.cameras.overlay(path[len('/overlay/'):-len('.json')], scene, tip))
         if path == '/health.json':
             return self.send_json(NODE.health.snapshot())
+        if path == '/run_summary.json':
+            return self.send_json(run_summary(NODE))
+        if path == '/run_summary.md':
+            body = run_summary_markdown(run_summary(NODE)).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/markdown; charset=utf-8')
+            self.send_header('Content-Disposition', 'attachment; filename="run_summary.md"')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == '/rc_state.json':
+            # Mode comes from the backend (twin.sh exports TWIN_MODE / TWIN_RUN_MANIFEST), never guessed by the page.
+            return self.send_json(rc_state(NODE.calib_session_text))
         if path == '/record/start':
             return self.send_json({'recording': True, 'file': NODE.recorder.start()})
         if path == '/record/stop':

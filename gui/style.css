@@ -377,3 +377,23 @@ body.splash-on main { inset: 0; }
 }
 .det-pill.ok { border-color: rgba(63, 185, 80, 0.65); }
 .det-pill small { font-size: 10px; color: var(--quiet); }
+
+/* RC 4 Dec: backend-driven mode banner + calibration session panel (always visible, survives refresh) */
+.mode-banner { position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 1000; padding: 3px 18px;
+  border-radius: 0 0 10px 10px; font: 700 13px/1.4 system-ui, sans-serif; letter-spacing: 0.08em; pointer-events: none; }
+.mode-banner.mode-sim { background: #1f6feb; color: #fff; }
+.mode-banner.mode-replay { background: #8957e5; color: #fff; }
+.mode-banner.mode-real { background: #da3633; color: #fff; font-size: 15px; }
+.mode-banner.mode-unknown { background: #6e7681; color: #fff; }
+.rc-session { position: fixed; right: 12px; bottom: 12px; z-index: 999; width: min(460px, 92vw); padding: 10px 12px;
+  border-radius: 10px; background: rgba(13,17,23,0.92); color: #e6edf3; font: 13px/1.45 system-ui, sans-serif;
+  border: 1px solid #30363d; }
+.rc-session .rc-row { margin: 2px 0; }
+.rc-session .rc-notice { color: #d29922; }
+.rc-session .rc-manual { background: #da3633; color: #fff; font-weight: 700; padding: 4px 6px; border-radius: 6px; }
+.rc-session.st-failed { border-color: #da3633; }
+.rc-session.st-waiting_operator { border-color: #3fb950; }
+.rc-session.st-completed { border-color: #1f6feb; }
+.rc-session button { border: 0; border-radius: 980px; padding: 6px 16px; background: #0071e3; color: #fff; font-weight: 600; cursor: pointer; }
+.rc-session button.ghost { background: #30363d; }
+.rc-session .rc-ts, .rc-session .rc-wait { color: #8b949e; font-size: 12px; margin-left: 6px; }

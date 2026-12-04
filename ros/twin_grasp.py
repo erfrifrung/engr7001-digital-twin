@@ -59,6 +59,16 @@ def yaw_quat(yaw):
     return (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
 
 
+def world_aabb_dims(dims, quat):
+    """Full extents of the world-axis-aligned box that encloses a box of `dims` turned by `quat`.
+
+    For checks that only understand axis-aligned boxes (envelope_protection.evaluate_envelope): passing a WP3 block's
+    own dims there drops its yaw, so a 75 x 25 mm block turned 90 deg is checked lying along x and the TCP over its
+    ends gets no slow-down. The enclosing box is conservative (never smaller than the block)."""
+    R = quat_to_matrix(quat)
+    return tuple(float(v) for v in np.abs(R) @ np.asarray(dims, float))
+
+
 def is_fixed(oid):
     return oid.startswith(FIXED_PREFIXES)
 

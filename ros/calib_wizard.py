@@ -87,10 +87,20 @@ class Wizard(Node):
         payload.update(extra)
         self.lease_pub.publish(String(data=json.dumps(payload)))
 
-    def show(self, title, text, capture=False, button='Continue', ask_text=None):
-        """Prompt in the terminal and in the app. ask_text: placeholder for an optional typed answer in the app."""
+    def show(self, title, text, capture=False, button='Continue', ask_text=None, phase=None, waiting_for=None,
+             step=None):
+        """Prompt in the terminal and in the app. ask_text: placeholder for an optional typed answer in the app.
+        phase/waiting_for/step feed the server-side session (calib_session.py) that the GUI renders."""
         print(f'\n=== {title} ===\n{text}', flush=True)
         payload = {'title': title, 'text': text, 'capture': capture, 'button': button}
+        if phase:
+            payload['phase'] = phase
+            if phase != 'waiting_operator':
+                payload['button'] = None
+        if waiting_for:
+            payload['waiting_for'] = waiting_for
+        if step:
+            payload['step'] = step
         if ask_text:
             payload['ask_text'] = ask_text
         self.prompt_pub.publish(String(data=json.dumps(payload)))
@@ -137,27 +147,37 @@ def open_images(paths):
 
 
 def step_a(w, wp3_dir, ref):
-    w.show('Calibration 1 of 2: cameras',
-           '1. Lay the 8x6 checkerboard flat on the table, inside the cameras\' view. Do not move it again until '
-           'calibration is finished.\n'
-           '2. The arm goes to its home pose now (the wrist camera is calibrated from there, and must be back '
-           'there for live perception).\n'
-           '3. Keep hands and the arm out of the cameras\' view.\nThen continue.')
+    # 2 Dec: the Continue prompt was shown BEFORE the blocking home move and wait() cleared any press made during
+    # it, so an early press vanished and the card never changed. Now: equipment state during the move, then the
+    # operator prompt (with its single Continue) only once the arm is home.
+    w.show('Calibration 1 of 2: cameras', 'The arm is moving to its home pose (the wrist camera is calibrated from '
+           'there). Wait; keep clear of the arm.', phase='waiting_equipment', step=1,
+           waiting_for='motion: arm moving to home pose')
     res = w.go_home_gated()
-    if res.get('status') not in ('completed', 'succeeded'):
+    home_ok = res.get('status') in ('completed', 'succeeded')
+    if not home_ok:
         print(f'  WARNING: gated go_home did not complete ({res})')
+    w.show('Calibration 1 of 2: cameras',
+           ('The arm is at home.\n' if home_ok else
+            f'WARNING: the home move did not complete ({res.get("status")}). Bring the arm home, then continue.\n')
+           + '1. Lay the 8x6 checkerboard flat on the table, inside the cameras\' view. Do not move it again until '
+           'calibration is finished.\n'
+           '2. Keep hands and the arm out of the cameras\' view.\nThen press Continue.',
+           phase='waiting_operator', step=1, waiting_for='operator: board flat in view, hands clear, press Continue')
     w.wait()
     flips = []
     while True:
         out = os.path.expanduser('~/wp3_board_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
         flag = ''.join(f' --flip {f}' for f in flips)
-        w.show('Calibration 1 of 2: cameras', 'Measuring the board with all three cameras (about 20 s) ...')
+        w.show('Calibration 1 of 2: cameras', 'Measuring the board with all three cameras (about 20 s) ...',
+               phase='processing', step=1, waiting_for='cameras: measuring the board (about 20 s)')
         code, text = run_wp3(wp3_dir, f'python3 scripts/register_board.py "{out}" "{ref}" --pitch-mm 20{flag}')
         print(text[-3000:])
         pngs = [os.path.join(out, f'{r}_board.png') for r in ('wrist', 'tripod', 'third')]
         if not os.path.exists(os.path.join(out, 'current_board_tf.json')):
             w.show('Camera calibration failed', 'register_board.py did not finish (see above: a camera missing, '
-                   'or the board not fully visible). Fix it, then continue to try again.')
+                   'or the board not fully visible). Fix it, then continue to try again.',
+                   phase='failed', step=1, button='Retry', waiting_for='camera or board: a camera missing or board not fully visible')
             w.wait()
             continue
         open_images(pngs)
@@ -178,7 +198,8 @@ def step_a(w, wp3_dir, ref):
         if not fit.get('passed_stationary_smoke_gate'):
             w.show('Camera calibration not good enough',
                    'The board checks did not pass (numbers above: reprojection, drift, depth). Usually: board not '
-                   'flat, partly hidden, glare, or something moved. Fix it, then continue to measure again.')
+                   'flat, partly hidden, glare, or something moved. Fix it, then continue to measure again.',
+                   phase='failed', step=1, button='Retry', waiting_for='board: fit rejected (not flat, hidden, glare or moved)')
             w.wait()
             continue
         print(f'  Step A passed: {out}')

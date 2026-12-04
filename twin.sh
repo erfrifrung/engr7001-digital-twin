@@ -32,6 +32,12 @@ BIND="127.0.0.1"; ORIGINS=(); ROSBRIDGE=0
 ETEE_BIND="127.0.0.1"; ETEE_ALLOW_IPS=()
 GUI_PORT=8000; PC_PORT=9091; ETEE_PORT=5005; ROSBRIDGE_PORT=9090
 ALLOW_WP3_BOOTSTRAP=0
+WP3_ADVISORY_MODE=off
+WP3_CROSS_VIEW_MAX_SKEW_S=0.070
+WP3_PLANE_MAX_OFFSET_MM=15.0
+WP3_STITCH_MIN_PERIOD_S=2.0
+WP3_SEMANTIC_MIN_PERIOD_S=-1.0
+WP3_MAX_POSE_AGE_MS=0
 SEMANTIC_WEIGHTS="${WP3_SEMANTIC_WEIGHTS:-}"
 VISUAL_PROMPTS="${WP3_VISUAL_PROMPTS:-}"
 SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
@@ -70,6 +76,12 @@ while [ $# -gt 0 ]; do
     --pc-port) need "$@"; PC_PORT="$2"; shift ;;
     --etee-port) need "$@"; ETEE_PORT="$2"; shift ;;
     --rosbridge-port) need "$@"; ROSBRIDGE_PORT="$2"; shift ;;
+    --advisory-mode) need "$@"; WP3_ADVISORY_MODE="$2"; shift ;;
+    --plane-max-offset-mm) need "$@"; WP3_PLANE_MAX_OFFSET_MM="$2"; shift ;;
+    --cross-view-max-skew-s) need "$@"; WP3_CROSS_VIEW_MAX_SKEW_S="$2"; shift ;;
+    --stitch-min-period-s) need "$@"; WP3_STITCH_MIN_PERIOD_S="$2"; shift ;;
+    --semantic-min-period-s) need "$@"; WP3_SEMANTIC_MIN_PERIOD_S="$2"; shift ;;
+    --max-pose-age-ms) need "$@"; WP3_MAX_POSE_AGE_MS="$2"; shift ;;
     --allow-wp3-bootstrap) ALLOW_WP3_BOOTSTRAP=1 ;;
     --semantic-weights) need "$@"; SEMANTIC_WEIGHTS="$2"; shift ;;
     --visual-prompts) need "$@"; VISUAL_PROMPTS="$2"; shift ;;
@@ -328,12 +340,12 @@ say "scene built (baseplate, AC box, E-stop, fence)"
 # detections land in the wrong place once the arm leaves Home. wrist_mount_tf.py publishes tripod/third like WP3 and
 # hangs wrist_link under link_eef (WP3 V4 then looks it up at each image stamp).
 if [ $LIVE = 1 ] && [ -z "$REPLAY" ]; then
-  # newest camera calibration: WP3_BOARD_TF, else the one recorded in ~/twin_calibration/last_camera_cal.txt, else the
-  # newest current_board_tf.json by FILE time (folder times change when later runs write into an old folder)
+  # Auto-select the same usable reference as the wizard. An explicit override
+  # is qualified by wrist_mount_tf when loading its transforms.
   CAM_BOARD_TF="${WP3_BOARD_TF:-}"
-  LAST_CAL="$(cat "$HOME/twin_calibration/last_camera_cal.txt" 2>/dev/null || true)"
-  [ -z "$CAM_BOARD_TF" ] && [ -n "$LAST_CAL" ] && [ -f "$LAST_CAL/current_board_tf.json" ] && CAM_BOARD_TF="$LAST_CAL/current_board_tf.json"
-  [ -z "$CAM_BOARD_TF" ] && CAM_BOARD_TF="$(ls -t "$HOME"/wp3_board_*/current_board_tf.json 2>/dev/null | head -1)"
+  if [ -z "$CAM_BOARD_TF" ]; then
+    CAM_BOARD_TF="$(python3 -c 'from calib_launcher import current_camera_cal; from pathlib import Path; d = current_camera_cal(); print(Path(d) / "current_board_tf.json" if d else "")')"
+  fi
   if ros2 node list 2>/dev/null | grep -q '/wp3_hazem_static_board$'; then
     die "WP3's publish_board_tf.py is running: stop it first (twin.sh now publishes the camera positions, wrist on the arm)"
   fi
@@ -352,16 +364,23 @@ if [ $LIVE = 1 ] && [ -z "$REPLAY" ]; then
   fi
 fi
 
+# FastDDS SHM profile (falls back to WP3's) + ROCm LD_LIBRARY_PATH, exported before WP3/perception start
+source "$ROS/perception_env.sh"
+
 # ---------------------------------------------------------------- 3. WP3 live / replay (when perception uses wp3 or hybrid)
 if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] || [ -n "$REPLAY" ]; }; then
-  WP3_ARGS=(--v4 on --gpu "$GPU_MODE" --third-ns /perception/third --save-dir "$LOGS/wp3_live")
+  WP3_ARGS=(--v4 on --gpu "$GPU_MODE" --third-ns /perception/third --save-dir "$LOGS/wp3_live"
+    --advisory-mode "$WP3_ADVISORY_MODE" --cross-view-max-skew-s "$WP3_CROSS_VIEW_MAX_SKEW_S" --plane-max-offset-mm "$WP3_PLANE_MAX_OFFSET_MM"
+    --stitch-min-period-s "$WP3_STITCH_MIN_PERIOD_S" --semantic-min-period-s "$WP3_SEMANTIC_MIN_PERIOD_S")
   [ -n "$SEMANTIC_WEIGHTS" ] && WP3_ARGS+=(--semantic-weights "$SEMANTIC_WEIGHTS")
   [ -n "$VISUAL_PROMPTS" ] && WP3_ARGS+=(--visual-prompts "$VISUAL_PROMPTS")
   [ -n "$SEMANTIC_PROMPTS" ] && WP3_ARGS+=(--semantic-prompts "$SEMANTIC_PROMPTS")
   [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ] && \
     WP3_ARGS+=(--config "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json")
   if [ -n "$REPLAY" ]; then
-    spawn bag_replay bag_replay.log ros2 bag play "$REPLAY" --loop --clock 100
+    # The bag holds the REAL arm's /joint_states and /tf; they would fight the simulated arm, so they are
+    # never replayed (/tf_static, cameras and IMU still are).
+    spawn bag_replay bag_replay.log ros2 bag play "$REPLAY" --loop --clock 100 --exclude-topics /joint_states /tf
     WP3_ARGS+=(--calibration-check off)
   fi
   if ros2 topic list 2>/dev/null | grep -q '^/wp3_live/health$'; then
@@ -385,7 +404,8 @@ CALIB_ARGS=(--board-thickness-mm "$BOARD_THICK" --out "$ROS/wp3_table_tf.yaml")
 [ $AUTO_CALIB = 1 ] && CALIB_ARGS+=(--auto-calibrate --yes)
 spawn self_calib self_calib.log python3 fiducial_self_calib.py "${CALIB_ARGS[@]}"
 # GUI "Recalibrate" button: runs calib_wizard.py on request (typed YES / TABLE in the app); every motion still gated
-if [ $LIVE = 1 ] && [ -z "$REPLAY" ] && [ -n "$WP3_DIR" ]; then
+# RC 4 Dec: also in --sim (with --fake-cameras the wizard can be rehearsed; its motion is the simulated arm's)
+if { [ $LIVE = 1 ] || [ "$MODE" = sim ]; } && [ -z "$REPLAY" ] && [ -n "$WP3_DIR" ]; then
   spawn calib_launcher calib_launcher.log python3 calib_launcher.py --wp3 "$WP3_DIR" --log-dir "$LOGS"
 fi
 
@@ -396,7 +416,7 @@ spawn etee_bridge etee_bridge.log python3 etee_bridge.py "${ETEE_ARGS[@]}"
 [ $FAKECAM = 1 ] && spawn fake_cameras fake_cameras.log python3 fake_cameras.py
 
 PERC_FLAGS=(--perception "$PERCEPTION")
-[ $LIVE = 1 ] && PERC_FLAGS+=(--live)
+[ $LIVE = 1 ] && PERC_FLAGS+=(--live --max-pose-age-ms "$WP3_MAX_POSE_AGE_MS")
 [ $MANUAL_TABLE = 1 ] && PERC_FLAGS+=(--manual-table)
 [ $AUTO_CALIB = 1 ] && PERC_FLAGS+=(--auto-calibrate)
 [ $MOCK = 1 ] && [ ${#MOCK_FLAGS[@]} -gt 0 ] && PERC_FLAGS+=("${MOCK_FLAGS[@]}")
@@ -413,6 +433,8 @@ else
   say "GUI uses built-in /ws/ros endpoint (Origin-checked, allow-listed topics)"
 fi
 cd "$HERE/gui"
+# mode banner: the backend says which mode this is (never guessed by the browser)
+export TWIN_MODE="$([ -n "$REPLAY" ] && echo replay || echo "$MODE")" TWIN_RUN_MANIFEST="$LOGS/manifest.json"
 spawn gui gui.log python3 twin_gui_server.py --bind "$BIND" --port "$GUI_PORT" --pc-port "$PC_PORT" "${ORIGINS[@]}"
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$GUI_PORT/" && break; sleep 0.5; done
 alive $HOLD_PID || die "the motion authority stopped: see $LOGS/etee_hold.log"

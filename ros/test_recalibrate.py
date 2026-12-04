@@ -76,7 +76,9 @@ def test_lab_fit_is_a_usable_reference():
     fits = glob.glob(os.path.expanduser('~/wp3_board_*/current_board_tf.json'))
     if not fits:
         pytest.skip('no lab fits on this machine')
-    ok, why = cl.usable_reference(max(fits, key=os.path.getmtime))
+    selected = cl.current_camera_cal()
+    assert selected is not None, 'lab fits exist but none is a usable current reference'
+    ok, why = cl.usable_reference(os.path.join(selected, 'current_board_tf.json'))
     assert ok, why
 
 

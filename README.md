@@ -1,3 +1,11 @@
+## Latest WP3 and twin integration build (4 December)
+
+The [`lab-4dec-p0` branch](https://github.com/erfrifrung/engr7001-digital-twin/tree/lab-4dec-p0) carries the reviewed twin updates. Pair it with [WP3 on `lab-4dec-p0`](https://github.com/erfrifrung/engr7001-perception/tree/lab-4dec-p0). Set `WP3_DIR` to that checkout's `versions/v3` directory when running the integrated setup. Use `bash twin.sh --sim --fake-cameras` for the simulation with mock camera streams.
+
+In live and replay modes, the scene bridge consumes WP3's `/wp3_live/scene_observation` snapshots and sends collision object updates to MoveIt. It keeps the fitted centre of a stacked block, takes the thickness from the configured profile and uses a 140 × 140 mm collision footprint when no measured footprint is available. That fallback can restrict paths near neighbouring blocks. The bridge publishes `/twin/wp3_pose_age` when running in JSON mode. Its age limit defaults to telemetry only (`--max-pose-age-ms 0`). Check camera and ROS timestamps before using the optional 150 ms filter.
+
+The wizard keeps its run ID and current step on the server and reports separate acknowledgements for the camera fit and the table transform. It skips failed or incomplete saved camera fits when choosing a reference. Bench and Jazzy tests are software evidence. Live metrology and receiver latency still need hardware measurements.
+
 ## Linux AMD Lab PC Quick-Start (Ubuntu 24.04 · ROS 2 Jazzy · ROCm RX 7650 GRE)
 
 ```bash
