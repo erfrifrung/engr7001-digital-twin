@@ -148,6 +148,7 @@ function subscribeAll() {
   topics.recordCmd = makeTopic('/twin/record_cmd', 'std_msgs/msg/String');
 
   makeTopic('/twin/calib_prompt', 'std_msgs/msg/String').subscribe((m) => showCalib(JSON.parse(m.data)));
+  makeTopic('/twin/calib_session', 'std_msgs/msg/String').subscribe((m) => renderSession(JSON.parse(m.data)));
   makeTopic('/twin/state', 'std_msgs/msg/String').subscribe((m) => {
     last.state = Date.now();
     if (replaying) return;
@@ -498,8 +499,88 @@ function showCalibTip() {
   const [x, y, z] = twin.fingertips_m;
   $('calib-tip').textContent = `Fingertip now: x ${mm(x)}  y ${mm(y)}  z ${mm(z)} mm`;
 }
+// RC 4 Dec: server-side calibration session (/twin/calib_session, latched) is the only source of truth for wizard
+// progress, mode and fit state; this page only renders it, so a refresh rebuilds everything from the server.
+let calibSession = null;
+function sendSession(action, extra) {
+  if (!topics.calibCmd) { toast('Not connected to the twin yet', 'warn'); return; }
+  const s = calibSession || {};
+  topics.calibCmd.publish({ data: JSON.stringify(Object.assign({ cmd: 'calib_session', action, run_id: s.run_id || null, step: s.step || null }, extra || {})) });
+}
+const ACK_TEXT = { applied: 'applied by receiver', saved_on_disk: 'saved on disk — NOT yet acknowledged', unavailable: 'receiver acknowledgement unavailable' };
+function fitLine(kind, f) {
+  if (!f || (!f.name && !f.file && f.epoch === undefined)) return `${kind}: none known`;
+  const when = f.saved_wall ? new Date(f.saved_wall * 1000).toLocaleString() : (f.epoch !== undefined && f.epoch !== null ? `epoch ${f.epoch}` : '');
+  return `${kind}: ${f.name || f.file || ''} ${when ? '(' + when + ')' : ''} → ${ACK_TEXT[f.ack] || 'receiver acknowledgement unavailable'}` +
+    (f.consumer_epoch ? ` [receiver epoch ${f.consumer_epoch}]` : '');
+}
+function renderSession(s) {
+  calibSession = s;
+  const el = $('rc-session');
+  if (!el) return;
+  if (!s) { el.innerHTML = '<b>Calibration session unavailable</b> (calib_launcher not running)'; return; }
+  const na = s.next_action;
+  const fits = s.fits || {};
+  const manual = fits.table && fits.table.manual;
+  el.className = 'rc-session st-' + s.state;
+  el.innerHTML =
+    `<div class="rc-row"><b>Calibration: ${s.state.replace('_', ' ').toUpperCase()}</b>` +
+    (s.run_id ? ` · run ${s.run_id} · step ${s.step} of ${s.n_steps} (${s.step_name})` : '') + '</div>' +
+    `<div class="rc-row">Waiting for: <b>${s.waiting_for || '-'}</b></div>` +
+    (s.notice ? `<div class="rc-row rc-notice">${s.notice}</div>` : '') +
+    `<div class="rc-row">${fitLine('Camera fit', fits.camera)}</div>` +
+    `<div class="rc-row">${fitLine('Table fit', fits.table)}</div>` +
+    (manual ? '<div class="rc-row rc-manual">MANUAL TABLE active (≈1.3 cm / 2.4° off the measured table): do not trust positions for grasp or scoring</div>' : '') +
+    `<div class="rc-row rc-actions">` +
+    (na ? `<button id="rc-next">${na.label}</button>` : '<span class="rc-wait">no operator action: equipment/processing</span>') +
+    (s.run_id && ['waiting_operator', 'waiting_equipment', 'processing', 'failed'].includes(s.state) ? ' <button id="rc-cancel" class="ghost">Cancel</button>' : '') +
+    `<span class="rc-ts"> updated ${s.updated ? new Date(s.updated * 1000).toLocaleTimeString() : '-'}</span></div>`;
+  const nb = $('rc-next');
+  if (nb) nb.onclick = () => {
+    if (na.cmd === 'start') {
+      const t = prompt('Type YES for cameras + table, or TABLE for the table only (the ARM MOVES TO HOME in step 1):');
+      if (t === null) return;
+      sendSession('start', { yes_token: t.trim().toUpperCase() });
+    } else sendSession(na.cmd);
+  };
+  const cb = $('rc-cancel');
+  if (cb) cb.onclick = () => { if (confirm('Cancel calibration? Previous fits stay active.')) sendSession('cancel'); };
+}
+async function loadRcState() {
+  try {
+    const r = await (await fetch('/rc_state.json', { cache: 'no-store' })).json();
+    const b = $('mode-banner');
+    if (b) { b.textContent = `MODE: ${r.mode}`; b.className = 'mode-banner mode-' + String(r.mode).toLowerCase(); }
+    if (!calibSession || (r.calib_session && r.calib_session.updated >= (calibSession.updated || 0))) renderSession(r.calib_session);
+  } catch (e) { const b = $('mode-banner'); if (b) { b.textContent = 'MODE: backend unreachable'; b.className = 'mode-banner mode-unknown'; } }
+}
+loadRcState();
+setInterval(loadRcState, 2000);
+// Export run summary: the server composes it from telemetry it already has; download both formats
+$('btn-run-summary').addEventListener('click', async () => {
+  try {
+    const j = await (await fetch('/run_summary.json', { cache: 'no-store' })).json();
+    const md = await (await fetch('/run_summary.md', { cache: 'no-store' })).text();
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    for (const [name, body, type] of [[`run_summary_${stamp}.json`, JSON.stringify(j, null, 1), 'application/json'],
+                                      [`run_summary_${stamp}.md`, md, 'text/markdown']]) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([body], { type }));
+      a.download = name; a.click();
+    }
+    toast('Run summary exported (JSON + Markdown)', 'good');
+  } catch (e) { toast('Run summary export failed: ' + e, 'bad'); }
+});
+
 function captureCalib() {
   if (!topics.calib || !calib) return;
+  // Session-tracked prompts (no typed answer, no fingertip capture): send an idempotent request carrying run + step
+  if (calibSession && calibSession.run_id && !calib.ask_text && !calib.capture && calibSession.next_action &&
+      ['continue', 'retry'].includes(calibSession.next_action.cmd)) {
+    sendSession(calibSession.next_action.cmd);
+    play('tick');
+    return;
+  }
   const typed = calib.ask_text ? $('calib-answer').value.trim().toLowerCase() : '';
   topics.calib.publish({ data: typed ? `answer:${typed}` : 'capture' });
   play('tick');

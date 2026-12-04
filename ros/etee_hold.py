@@ -1067,7 +1067,10 @@ class EteeHold(pp.PickPlace):
         except Exception:
             return
         fixed, dyn = [], []
-        for oid, dims, xyz, _ in boxes:
+        for oid, dims, xyz, quat in boxes:
+            # evaluate_envelope only knows axis-aligned boxes: use the world box that encloses the turned one, or a
+            # WP3 block at 90 deg yaw is checked lying along x (audit E4)
+            dims = tg.world_aabb_dims(dims, quat)
             if tg.is_fixed(oid):
                 fixed.append((oid, dims, xyz))
             else:

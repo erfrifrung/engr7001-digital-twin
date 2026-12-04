@@ -9,8 +9,11 @@ Fixes & Optimizations (4b.6, Trap T2, Trap T4):
   2. Live FK robot-link capsule self-mask (85 mm radius across link2..link6, gripper, D435i bracket).
   3. Vectorized 1D ray-clipped depth -> world -> heightmap fast path (< 8 ms CPU for 3 cameras) + 1.5 mm
      per-side footprint inset correcting depth-bloom oversize (~28x78 mm -> ~25x75 mm).
-  4. Hybrid corroboration mask (--hybrid, Trap T4): suppresses heightmap cells within 60 mm around active
-     `wp3_*` blocks so unknown props/hands get `obj_*` collision boxes without double-boxing Jenga blocks.
+  4. Hybrid corroboration mask (--hybrid, Trap T4): suppresses heightmap cells within 12 mm around active
+     `wp3_*` blocks, and only up to the block's own top (+12 mm), so a hand or tool reaching over a block still
+     gets an `obj_*` collision box while the Jenga block itself is not double-boxed.
+  5. YOLOE `robot_gripper` leak filter, ground-gated: a depth blob under a gripper mask is dropped only when it
+     reaches up to the gripper; a low object resting on the table (a block about to be grasped) is kept.
 """
 import argparse
 import math
@@ -37,7 +40,14 @@ ROBOT_RADIUS = 0.085        # m, points this close to arm/gripper/D435i capsules
 GRIPPER_RADIUS = 0.085
 FIXED_MARGIN = 0.015        # m, around the fixed scene parts
 DEFAULT_INSET_M = 0.0015    # m per side, corrects depth-bloom oversize
-HYBRID_PAD_M = 0.060        # m, suppress depth cells around corroborated wp3_* blocks
+HYBRID_PAD_M = 0.012        # m, suppress depth cells around corroborated wp3_* blocks (was 60 mm: hid hands)
+HYBRID_PAD_Z_M = 0.012      # m, ... but only cells no higher than the block top + this (height gate)
+GRIPPER_LEAK_RADIUS_M = 0.065   # m, xy radius around a YOLOE robot_gripper centroid
+GRIPPER_LEAK_GROUND_M = 0.030   # m, blobs whose top is this low above the table are grounded objects, never leaks
+GRIPPER_LEAK_Z_TOL_M = 0.030    # m, a leak blob's top must reach to within this of the gripper centroid height
+GRIPPER_MIN_CONF = 0.70
+WRIST_LINK = 'wrist_link'
+ARM_EEF_LINKS = ('link_eef', 'link6', 'link_tcp')
 ARM_LINKS = ['link_base', 'link1', 'link2', 'link3', 'link4', 'link5', 'link6', 'link_eef']
 
 _UV_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
@@ -74,6 +84,48 @@ def quat_to_R(q):
     return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def tf_timeout(seconds: float):
+    """TF lookup timeout. tf2_ros.Buffer wants rclpy.duration.Duration; builtin_interfaces.msg.Duration has no
+    `seconds` field (it raised inside a swallowed except, so the stamped wrist lookup always failed)."""
+    from rclpy.duration import Duration
+    return Duration(seconds=float(seconds))
+
+
+def wrist_tf_is_dynamic(frames_yaml: str | None, wrist_link: str = WRIST_LINK,
+                        arm_links=ARM_EEF_LINKS) -> bool:
+    """True when the TF tree hangs `wrist_link` under an arm link (wrist_mount_tf.py), i.e. the wrist camera moves
+    with the arm. `frames_yaml` is tf2_ros.Buffer.all_frames_as_yaml()."""
+    if not frames_yaml:
+        return False
+    lines = frames_yaml.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().rstrip(':').strip("'\"") != wrist_link or not line.rstrip().endswith(':'):
+            continue
+        for sub in lines[i + 1:i + 8]:
+            st = sub.strip()
+            if st.startswith('parent:'):
+                return st.split(':', 1)[1].strip().strip("'\"") in arm_links
+            if sub and not sub[0].isspace():
+                break
+    return False
+
+
+def gripper_points_world(payload: dict, R_world_frame, t_world_frame,
+                         min_conf: float = GRIPPER_MIN_CONF) -> list[tuple[float, float, float]]:
+    """High-confidence YOLOE `robot_gripper` centroids from a /wp3_live/gpu_detections payload, in world."""
+    R = np.asarray(R_world_frame, dtype=float)
+    t = np.asarray(t_world_frame, dtype=float)
+    out = []
+    for d in payload.get('detections') or []:
+        if not isinstance(d, dict) or d.get('class_name') != 'robot_gripper':
+            continue
+        if float(d.get('confidence', 0.0)) < min_conf or not d.get('xyz_m') or len(d['xyz_m']) < 3:
+            continue
+        pw = R @ np.asarray(d['xyz_m'][:3], dtype=float) + t
+        out.append((float(pw[0]), float(pw[1]), float(pw[2])))
+    return out
 
 
 def wrist_depth_allowed(q_now, dq_now, js_age_s: float, home_q=bs.HOME_Q,
@@ -266,14 +318,31 @@ def fast_frames_to_height_map(
 def is_semantic_gripper_leak(
     cx_world: float,
     cy_world: float,
-    gripper_xy_world: list[tuple[float, float]],
+    gripper_world,
     *,
-    radius_m: float = 0.065,
+    top_world: float | None = None,
+    z_table: float | None = None,
+    radius_m: float = GRIPPER_LEAK_RADIUS_M,
+    ground_m: float = GRIPPER_LEAK_GROUND_M,
+    z_tol_m: float = GRIPPER_LEAK_Z_TOL_M,
 ) -> bool:
-    """True when an uncorroborated depth blob sits on top of a high-confidence YOLOE `robot_gripper` mask."""
-    for gx, gy in gripper_xy_world:
-        if math.hypot(float(cx_world) - float(gx), float(cy_world) - float(gy)) <= float(radius_m):
-            return True
+    """True when an uncorroborated depth blob is really the gripper (a YOLOE `robot_gripper` mask leaking into depth).
+
+    Ground gate: when the blob's top height is known, a blob whose top is within `ground_m` of the table is a real
+    object lying on the table and is never dropped, and with a 3D gripper centroid the blob must reach up to within
+    `z_tol_m` of the gripper's height. A Jenga block under a descending gripper therefore stays a collision object.
+    Entries in `gripper_world` are (x, y) or (x, y, z).
+    """
+    for g in gripper_world:
+        gx, gy = float(g[0]), float(g[1])
+        if math.hypot(float(cx_world) - gx, float(cy_world) - gy) > float(radius_m):
+            continue
+        if top_world is not None:
+            if z_table is not None and float(top_world) - float(z_table) <= float(ground_m):
+                continue
+            if len(g) >= 3 and float(top_world) < float(g[2]) - float(z_tol_m):
+                continue
+        return True
     return False
 
 
@@ -283,9 +352,16 @@ def suppress_wp3_footprints(
     wp3_boxes,
     *,
     pad_m: float = HYBRID_PAD_M,
+    pad_z_m: float = HYBRID_PAD_Z_M,
+    z_table: float | None = None,
     cell: float = CELL,
 ) -> np.ndarray:
-    """Trap T4 hybrid mask: NaN out cells within `pad_m` around active corroborated `wp3_*` blocks."""
+    """Trap T4 hybrid mask: NaN out cells within `pad_m` around active corroborated `wp3_*` blocks.
+
+    Height gate: when a box carries its top height (6th tuple entry / dict key `top_z`, world z) and `z_table` is
+    given, only cells no higher than `top - z_table + pad_z_m` are suppressed (`hm` is height above the table), so a
+    hand, tool or gripper above a block is still seen by depth. Boxes without a top height suppress the full column.
+    """
     if not wp3_boxes:
         return hm
     out = hm.copy()
@@ -295,19 +371,27 @@ def suppress_wp3_footprints(
     gy = y0 + (np.arange(ny, dtype=np.float32) + 0.5) * cell
     XX, YY = np.meshgrid(gx, gy, indexing='ij')
     for b in wp3_boxes:
+        top_z = None
         if isinstance(b, dict):
             cx, cy = float(b['cx']), float(b['cy'])
             hx, hy = float(b['lx']) * 0.5 + pad_m, float(b['ly']) * 0.5 + pad_m
             yaw = float(b.get('yaw', 0.0))
+            top_z = b.get('top_z')
         else:
             cx, cy, lx, ly, yaw = (float(v) for v in b[:5])
             hx, hy = lx * 0.5 + pad_m, ly * 0.5 + pad_m
+            if len(b) >= 6:
+                top_z = b[5]
         dx = XX - cx
         dy = YY - cy
         c, s = math.cos(-yaw), math.sin(-yaw)
         lx_p = c * dx - s * dy
         ly_p = s * dx + c * dy
-        out[(np.abs(lx_p) <= hx) & (np.abs(ly_p) <= hy)] = np.nan
+        sel = (np.abs(lx_p) <= hx) & (np.abs(ly_p) <= hy)
+        if top_z is not None and z_table is not None:
+            with np.errstate(invalid='ignore'):
+                sel &= ~(out > (float(top_z) - float(z_table) + float(pad_z_m)))   # NaN cells stay selected
+        out[sel] = np.nan
     return out
 
 
@@ -440,7 +524,6 @@ class Tracker:
 def main():
     import json
     import rclpy
-    from builtin_interfaces.msg import Duration as RosDuration
     from geometry_msgs.msg import Pose
     from moveit_msgs.msg import CollisionObject, ObjectColor, PlanningScene, PlanningSceneComponents
     from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
@@ -458,7 +541,10 @@ def main():
     ap.add_argument('--rate', type=float, default=4.0)
     ap.add_argument('--min-height-mm', type=float, default=MIN_H * 1000)
     ap.add_argument('--no-finger-contact', action='store_true')
-    ap.add_argument('--hybrid', action='store_true', help='suppress depth boxes within 60 mm of active wp3_* blocks')
+    ap.add_argument('--hybrid', action='store_true',
+                    help='suppress depth cells within --hybrid-pad-mm of active wp3_* blocks, up to the block top')
+    ap.add_argument('--hybrid-pad-mm', type=float, default=HYBRID_PAD_M * 1000,
+                    help='xy pad (and height pad) around wp3_* blocks in --hybrid mode (default 12)')
     ap.add_argument('--clear-wp3', action='store_true', help='remove stale wp3_* collision boxes on startup')
     ap.add_argument('--check', action='store_true')
     args = ap.parse_args()
@@ -489,6 +575,11 @@ def main():
             self.has_dynamic_wrist_tf = self._check_dynamic_wrist_tf()
             self._gripper_leak_xy: list[tuple[float, float]] = []
             self._gripper_leak_t = 0.0
+            self._gpu_dets_err_t = 0.0
+            # RC 4 Dec: failures on these two traced paths are counted and shown in the [status] line.
+            self.silent_failures = {'gpu_dets': 0, 'wrist_tf': 0}
+            self._wrist_tf_err_t = 0.0
+            self._calib_dynamic_wrist = False
             self.create_subscription(String, '/wp3_live/gpu_detections', self._on_gpu_dets, 5)
             self.create_subscription(JointState, '/joint_states', self.on_js, 20)
             self.create_subscription(JointState, '/xarm/joint_states', self.on_js, 50)
@@ -498,25 +589,32 @@ def main():
         def _on_gpu_dets(self, msg):
             try:
                 payload = json.loads(msg.data)
-                dets = payload.get('detections') or []
-                g_tbl = [
-                    d['xyz_m'] for d in dets
-                    if isinstance(d, dict) and d.get('class_name') == 'robot_gripper' and float(d.get('confidence', 0.0)) >= 0.70
-                ]
-                if not g_tbl:
+                if not any(isinstance(d, dict) and d.get('class_name') == 'robot_gripper'
+                           for d in payload.get('detections') or []):
                     self._gripper_leak_xy = []
                     return
                 t = self.tf.lookup_transform(bs.FRAME, payload.get('frame_id', 'jenga_table'), Time())
-                R = tg.quat_to_matrix((t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w))
-                tr = np.array([t.transform.translation.x, t.transform.translation.y, t.transform.translation.z])
-                out_xy = []
-                for xyz in g_tbl:
-                    pw = R @ np.asarray(xyz, dtype=float) + tr
-                    out_xy.append((float(pw[0]), float(pw[1])))
-                self._gripper_leak_xy = out_xy
+                ro, tr = t.transform.rotation, t.transform.translation
+                self._gripper_leak_xy = gripper_points_world(
+                    payload, quat_to_R((ro.x, ro.y, ro.z, ro.w)), (tr.x, tr.y, tr.z))
                 self._gripper_leak_t = time.monotonic()
-            except Exception:
+            except Exception as e:                               # noqa: BLE001
+                self.silent_failures['gpu_dets'] += 1
+                now = time.monotonic()
+                if now - self._gpu_dets_err_t > 5.0:            # was a silent `pass` (hid a NameError)
+                    self._gpu_dets_err_t = now
+                    self.get_logger().warning(f'gpu_detections ignored: {type(e).__name__}: {e}')
+
+        def refresh_wrist_tf_mode(self):
+            """Dynamic wrist TF = calibration says so, or the TF tree hangs wrist_link on the arm (wrist_mount_tf.py)."""
+            dyn = self._check_dynamic_wrist_tf() or self._calib_dynamic_wrist
+            try:
+                dyn = dyn or wrist_tf_is_dynamic(self.tf.all_frames_as_yaml())
+            except Exception:                                    # noqa: BLE001
                 pass
+            if dyn != self.has_dynamic_wrist_tf:
+                self.get_logger().info(f'wrist depth: {"follows the arm (stamped TF)" if dyn else "Home-pose gate"}')
+            self.has_dynamic_wrist_tf = dyn
 
         @staticmethod
         def _check_dynamic_wrist_tf() -> bool:
@@ -527,6 +625,7 @@ def main():
             try:
                 d = json.loads(msg.data)
                 if isinstance(d.get('T_flange_wrist_link'), list):
+                    self._calib_dynamic_wrist = True
                     self.has_dynamic_wrist_tf = True
             except Exception:
                 pass
@@ -604,7 +703,8 @@ def main():
                                   c[1] - size[1] / 2 + 0.01, c[1] + size[1] / 2 - 0.01)
                     elif is_wp3:
                         yaw = math.atan2(R_obj[1, 0], R_obj[0, 0])
-                        wp3_boxes.append((float(c[0]), float(c[1]), float(size[0]), float(size[1]), yaw))
+                        top_z = float(c[2]) + 0.5 * float(abs(R_obj[2, :]) @ size)   # world z of the box top
+                        wp3_boxes.append((float(c[0]), float(c[1]), float(size[0]), float(size[1]), yaw, top_z))
                     else:
                         fixed.append((c, R_obj, size))
             self.fixed = fixed
@@ -634,13 +734,22 @@ def main():
             if 'depth' in frame:
                 tries.append(frame.replace('depth', 'color'))
             q_time = Time.from_msg(stamp) if (use_stamp and stamp is not None) else Time()
+            last = None
             for f in tries:
                 try:
                     if use_stamp and stamp is not None:
-                        return self.tf.lookup_transform(bs.FRAME, f, q_time, timeout=RosDuration(seconds=0.05)), f
+                        return self.tf.lookup_transform(bs.FRAME, f, q_time, timeout=tf_timeout(0.05)), f
                     return self.tf.lookup_transform(bs.FRAME, f, Time()), f
-                except Exception:
+                except Exception as e:                           # noqa: BLE001
+                    last = e
                     continue
+            if use_stamp and stamp is not None:                  # stamped (wrist) path: count + throttled warning
+                self.silent_failures['wrist_tf'] += 1
+                now = time.monotonic()
+                if now - self._wrist_tf_err_t > 5.0:
+                    self._wrist_tf_err_t = now
+                    self.get_logger().warning(f'stamped TF {bs.FRAME} <- {frame} failed '
+                                              f'({self.silent_failures["wrist_tf"]} total): {type(last).__name__}: {last}')
             return None, None
 
         def collect_frames(self):
@@ -714,7 +823,9 @@ def main():
         def report(self):
             cams = '; '.join(f'{k}: {v}' for k, v in sorted(self.status.items())) or 'NO DEPTH CAMERAS FOUND'
             self.get_logger().info(f'[status] {cams} | {self.n_points // 1000}k points on table, '
-                                   f'table z={self.z_table * 1000:+.1f} mm, {self.n_objects} objects')
+                                   f'table z={self.z_table * 1000:+.1f} mm, {self.n_objects} objects | '
+                                   f'failures gpu_dets={self.silent_failures["gpu_dets"]} '
+                                   f'wrist_tf={self.silent_failures["wrist_tf"]}')
 
         def step(self):
             self.startup_cleanup()
@@ -733,7 +844,8 @@ def main():
             self.n_points = n_pts
             self.z_table = 0.8 * self.z_table + 0.2 * zt
             if args.hybrid and self.wp3_boxes:
-                hm = suppress_wp3_footprints(hm, self.region, self.wp3_boxes, pad_m=HYBRID_PAD_M)
+                pad = args.hybrid_pad_mm / 1000.0
+                hm = suppress_wp3_footprints(hm, self.region, self.wp3_boxes, pad_m=pad, pad_z_m=pad, z_table=zt)
             dets = find_objects(hm, self.region, min_h=args.min_height_mm / 1000.0)
             self.n_objects = len(dets)
             shown, gone = self.tracker.update(dets, time.monotonic())
@@ -747,7 +859,8 @@ def main():
             for oid, o in shown.items():
                 if oid in held:
                     continue
-                if fresh_grip and is_semantic_gripper_leak(o['cx'], o['cy'], fresh_grip):
+                if fresh_grip and is_semantic_gripper_leak(o['cx'], o['cy'], fresh_grip,
+                                                           top_world=self.z_table + o['top'], z_table=self.z_table):
                     continue
                 obj = CollisionObject(id=oid, operation=CollisionObject.ADD)
                 obj.header.frame_id = bs.FRAME
@@ -796,6 +909,7 @@ def main():
             now = time.monotonic()
             if now - last_disc > 3.0:
                 node.discover()
+                node.refresh_wrist_tf_mode()
                 last_disc = now
             if now - last_step >= 1.0 / args.rate:
                 last_step = now

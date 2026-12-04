@@ -82,16 +82,21 @@ def load_fit(path):
     """Same checks as WP3's publish_board_tf.py: a passed fit with finite 4 x 4 jenga_table -> <cam>_link transforms."""
     with open(path, encoding='utf-8') as f:
         fit = json.load(f)
-    if not fit.get('passed_stationary_smoke_gate') or fit.get('parent') != TABLE:
+    return fit_transforms(fit, path)
+
+
+def fit_transforms(fit, path):
+    if not isinstance(fit, dict) or fit.get('passed_stationary_smoke_gate') is not True or fit.get('parent') != TABLE:
         raise ValueError(f'{path}: not a passed board fit with parent {TABLE}')
+    transforms = fit.get('transforms')
+    if not isinstance(transforms, dict) or not transforms:
+        raise ValueError(f'{path}: no camera transforms')
     out = {}
-    for link, m in (fit.get('transforms') or {}).items():
+    for link, m in transforms.items():
         T = np.asarray(m, dtype=float)
         if T.shape != (4, 4) or not np.all(np.isfinite(T)):
             raise ValueError(f'{link}: expected a finite 4 x 4 transform')
         out[link] = T
-    if not out:
-        raise ValueError(f'{path}: no camera transforms')
     return out
 
 
