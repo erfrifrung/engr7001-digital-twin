@@ -98,6 +98,8 @@ while [ $# -gt 0 ]; do
     --fixed-wrist) FIXED_WRIST=1 ;;
     --pc-detail) need "$@"; PC_DETAIL="$2"; shift ;;
     --wp3-profile) need "$@"; WP3_PROFILE="$2"; shift ;;
+    --tier-c) WP3_TIER_C=1 ;;
+    --wp3-rate-hz) need "$@"; WP3_RATE_HZ="$2"; shift ;;
     --min-object-mm) need "$@"; MIN_OBJECT_MM="$2"; shift ;;
     --no-temporal-skip) TEMPORAL_SKIP=off ;;
     --rviz) RVIZ=1 ;;
@@ -429,6 +431,12 @@ if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] 
   [ -n "$SEMANTIC_WEIGHTS" ] && WP3_ARGS+=(--semantic-weights "$SEMANTIC_WEIGHTS")
   [ -n "$VISUAL_PROMPTS" ] && WP3_ARGS+=(--visual-prompts "$VISUAL_PROMPTS")
   [ -n "$SEMANTIC_PROMPTS" ] && WP3_ARGS+=(--semantic-prompts "$SEMANTIC_PROMPTS")
+  if [ "$WP3_TIER_C" = 1 ]; then
+    WP3_ARGS+=(--cpp-ingest on --advisory-oop on --rate-hz "${WP3_RATE_HZ:-30.0}" --publish-overlay off)
+    say "WP3 Tier-C C++ mode: ON (cpp_ingest SHM + _wp3_cpp_core + off-GIL parallel advisory, rate=${WP3_RATE_HZ:-30.0} Hz)"
+  elif [ -n "$WP3_RATE_HZ" ]; then
+    WP3_ARGS+=(--rate-hz "$WP3_RATE_HZ")
+  fi
   WOOD_CFG="$WP3_DIR/ros2_ws/src/wp3_live_perception/config/wooden_cubes_live.json"
   if [ "$WP3_PROFILE" = wood ]; then
     if [ -f "$WOOD_CFG" ]; then
@@ -450,7 +458,16 @@ if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] 
   else
     spawn wp3_live wp3_live.log bash "$WP3_DIR/scripts/launch_live.sh" "${WP3_ARGS[@]}"
     WP3_PID=${CHILDREN[-1]}
-    sleep 8
+    for _w in $(seq 1 20); do
+      alive $WP3_PID || break
+      if [ "$WP3_TIER_C" = 1 ] && [ -e "/dev/shm/wp3_ingest_v1_d${ROS_DOMAIN_ID:-67}" ] && grep -q "wp3_cpp_ingest READY" "$LOGS/wp3_live.log" 2>/dev/null; then
+        break
+      fi
+      if [ "$WP3_TIER_C" = 0 ] && grep -q "advisory_mode=" "$LOGS/wp3_live.log" 2>/dev/null; then
+        break
+      fi
+      sleep 0.5
+    done
     if ! alive $WP3_PID; then
       grep -h -m1 -E "requested but unavailable|FATAL|Error" "$LOGS/wp3_live.log" >> "$RUNLOG" || true
       die "WP3 live node stopped (see $LOGS/wp3_live.log)"
