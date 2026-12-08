@@ -144,9 +144,11 @@ class BlockTracker:
         self.applied = {}     # key -> (dims, xyz, quat)
         self.stale = set()
         self.deleted = set()
+        self.symmetry = {}    # key -> yaw symmetry period in degrees (180 rectangular, 90 square)
 
-    def observe(self, key, dims, xyz, quat, now):
+    def observe(self, key, dims, xyz, quat, now, yaw_symmetry_deg=180.0):
         self.latest[key] = (tuple(dims), tuple(xyz), tuple(quat), now)
+        self.symmetry[key] = float(yaw_symmetry_deg) if yaw_symmetry_deg and math.isfinite(float(yaw_symmetry_deg)) else 180.0
         self.deleted.discard(key)
 
     def delete(self, key):
@@ -167,10 +169,12 @@ class BlockTracker:
 
     def snapshot(self):
         """Copy of the bookkeeping, so a planning-scene update MoveIt rejects can be retried instead of lost."""
-        return dict(self.latest), dict(self.applied), set(self.stale), set(self.deleted)
+        return dict(self.latest), dict(self.applied), set(self.stale), set(self.deleted), dict(self.symmetry)
 
     def restore(self, snap):
         self.latest, self.applied, self.stale, self.deleted = dict(snap[0]), dict(snap[1]), set(snap[2]), set(snap[3])
+        if len(snap) >= 5:
+            self.symmetry = dict(snap[4])
 
     def _changed(self, key, dims, xyz, quat):
         old = self.applied.get(key)
@@ -181,7 +185,7 @@ class BlockTracker:
             return True
         if math.dist(xyz, oxyz) > self.move_tol:
             return True
-        return yaw_diff_deg(yaw_of_quat(quat), yaw_of_quat(oquat)) > self.yaw_tol
+        return yaw_diff_deg(yaw_of_quat(quat), yaw_of_quat(oquat), symmetry=self.symmetry.get(key, 180.0)) > self.yaw_tol
 
     def actions(self, now, skip=(), hold_removals=()):
         """Planning-scene actions since the last call. Keys in `skip` (objects attached to the gripper) are left
@@ -205,6 +209,7 @@ class BlockTracker:
                     out.append(('remove', key))
                     self.applied.pop(key, None)
                 self.stale.discard(key)
+                self.symmetry.pop(key, None)
                 del self.latest[key]
                 continue
             if age > self.stale_s:

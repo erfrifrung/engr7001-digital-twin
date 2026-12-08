@@ -82,3 +82,21 @@ def test_real_jazzy_bridge_emits_receipt_age_and_preserves_obstacle():
         if bridge is not None:
             bridge.destroy_node()
         rclpy.try_shutdown()
+
+
+def test_square_cube_90deg_symmetry_does_not_churn_bridge():
+    """F13 fixed: a 90-deg yaw flip on a square cube (yaw_symmetry_deg=90) produces zero spurious MoveIt moves."""
+    import math
+    from wp3_link import BlockTracker, rotz_quat
+
+    bt = BlockTracker()
+    dims = (0.045, 0.045, 0.038)
+    xyz = (0.30, 0.0, 0.019)
+    bt.observe("wp3_blocks_1", dims, xyz, rotz_quat(0.0), now=1.0, yaw_symmetry_deg=90.0)
+    assert [a[0] for a in bt.actions(1.0)] == ["add"]
+    # 90 deg rotation on square prop -> identical footprint, zero move emitted
+    bt.observe("wp3_blocks_1", dims, xyz, rotz_quat(math.pi / 2), now=1.2, yaw_symmetry_deg=90.0)
+    assert bt.actions(1.2) == []
+    # 20 deg rotation -> real move emitted
+    bt.observe("wp3_blocks_1", dims, xyz, rotz_quat(math.radians(20.0)), now=1.4, yaw_symmetry_deg=90.0)
+    assert [a[0] for a in bt.actions(1.4)] == ["move"]

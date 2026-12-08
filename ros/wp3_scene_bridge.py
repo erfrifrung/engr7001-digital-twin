@@ -254,12 +254,20 @@ class WP3SceneBridge(Node):
                 self.warn('dims', f'track {tid}: no measured footprint, using {fallback} mm collision fallback')
             p = Pose()
             p.position.x, p.position.y, p.position.z = centre
-            qx, qy, qz, qw = rotz_quat(float(tr.get('yaw_rad', 0.0)))
+            yaw_raw = float(tr.get('yaw_rad', 0.0))
+            if not math.isfinite(yaw_raw):
+                continue
+            qx, qy, qz, qw = rotz_quat(yaw_raw)
             p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = qx, qy, qz, qw
             w = self.to_world(frame_id, p)
             if w is None:
                 continue
-            self.tracker.observe(key, dims, w[0], w[1], now)
+            sym = float(tr.get('yaw_symmetry_deg', 180.0) or 180.0)
+            yaw_valid = bool((tr.get('validity_mask') or {}).get('yaw', True))
+            quat_use = w[1]
+            if not yaw_valid and key in self.tracker.applied:
+                quat_use = self.tracker.applied[key][2]
+            self.tracker.observe(key, dims, w[0], quat_use, now, yaw_symmetry_deg=sym)
 
     # ------------------------------------------------------------------ output
     def call(self, client, request):
