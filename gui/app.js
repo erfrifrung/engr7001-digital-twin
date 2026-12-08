@@ -2,7 +2,7 @@
 // binary WP3C point-cloud WebSocket (:9091 or /ws/pointcloud), Keyboard (Move/Angle/Joint) & Etee modes,
 // MJPEG cameras + 3D wireframes, alignment aid, gripper's-eye PiP, WebXR, health graphs, and dual recorders.
 import { play, soundOn, setSound } from './sounds.js?v=16';
-import { decodeWP3C } from './scene3d.js?v=16';
+import { decodeWP3C } from './scene3d.js?v=19';
 
 const $ = (id) => document.getElementById(id);
 const HOST = location.hostname || 'localhost';
@@ -27,7 +27,7 @@ import('./etee3d.js?v=16').then(({ EteeMotion }) => {
   $('recentre').addEventListener('click', () => motion.recentre());
 }).catch((e) => console.error('Etee motion view:', e));
 
-import('./scene3d.js?v=16').then(async ({ TwinScene }) => {
+import('./scene3d.js?v=19').then(async ({ TwinScene }) => {
   view = new TwinScene($('view'), (msg) => { $('view-msg').textContent = msg; });
   try {
     const { installExtras } = await import('./extras.js?v=16');
@@ -216,7 +216,7 @@ function subscribeAll() {
   });
   makeTopic('/twin/gui_scene', 'std_msgs/msg/String').subscribe((m) => {
     const s = JSON.parse(m.data);
-    if (s.ok && !replaying) { last.scene = Date.now(); last.sceneWs = last.scene; if (view) view.setObjects(s.objects); }
+    if (s.ok && !replaying) { last.scene = Date.now(); last.sceneWs = last.scene; if (view) view.setObjects(s.objects); showObjectCount(s.objects); }
   });
   makeTopic('/twin/gui_frustums', 'std_msgs/msg/String').subscribe((m) => {
     const f = JSON.parse(m.data);
@@ -247,9 +247,20 @@ function subscribeAll() {
     const gpu = gt.gpu || {};
     if (gt.stitcher_backend) {
       $('gpu-badge').textContent = `${gt.stitcher_backend}${gpu.fallback ? ' (fallback)' : ''} · ${gt.stitcher_ms || 0} ms`;
-      $('gpu-badge').title = gpu.reason || '';
+      $('gpu-badge').title = [gpu.reason, gt.stitch_worker && `cloud: ${gt.stitch_worker}`].filter(Boolean).join(' · ');
+    } else if (gt.advisory_mode === 'off') {
+      $('gpu-badge').textContent = 'Point cloud off (advisory off)';
+      $('gpu-badge').title = 'Pass --pc-detail high or --advisory-mode throttled|on to enable 3D point cloud';
     }
   });
+  setInterval(() => {
+    const b = $('gpu-badge');
+    if (!b || !last.health) return;
+    const age = (Date.now() - last.health) / 1000;
+    b.classList.toggle('stale', age > 3);
+    if (age > 3 && !b.textContent.startsWith('WP3 quiet')) b.dataset.prev = b.textContent;
+    if (age > 3) b.textContent = `WP3 quiet ${age.toFixed(0)} s`;
+  }, 1000);
   makeTopic('/twin/calibration_status', 'std_msgs/msg/String').subscribe((m) => {
     const c = JSON.parse(m.data);
     const fit = c.fit_rms_mm != null ? ` · fit ${c.fit_rms_mm} mm` : '';
@@ -282,7 +293,7 @@ async function pollScene() {
   if (now - last.sceneWs > 1500) {
     try {
       const s = await (await fetch('/scene.json', { cache: 'no-store' })).json();
-      if (s.ok) { last.scene = Date.now(); if (view && !replaying) view.setObjects(s.objects); }
+      if (s.ok) { last.scene = Date.now(); if (view && !replaying) { view.setObjects(s.objects); showObjectCount(s.objects); } }
     } catch { /* server restarting */ }
   }
   if (now - last.frustumsWs > 1500) {
@@ -438,6 +449,13 @@ function release(k) { held.delete(k); showKeys(); }
 function showKeys() { document.querySelectorAll('.key').forEach((el) => el.classList.toggle('on', held.has(el.dataset.key))); }
 
 let speedTouched = false;
+function showHelp() {
+  [
+    'Move: W/S fwd-back, A/D left-right, R/F up-down · C/O gripper · Shift = fine',
+    'Speed: 1-5 · Space = STOP · H = Home · N = next joint',
+    'Views: V 3D, T top, B side, M front, G close, Y grip cam · Shift+L layers',
+  ].forEach((t, i) => setTimeout(() => toast(t), i * 150));
+}
 function setSpeed(v) {
   const sl = $('speed');
   sl.value = Math.max(1, Math.min(Number(sl.max), Math.round(v)));
@@ -461,6 +479,7 @@ window.addEventListener('keydown', (e) => {
   if (low === 'p' && !e.repeat && calib) { captureCalib(); return; }
   if (mode === 'keyboard' && low === 'n' && !e.repeat) { selectJoint(joint % 6 + 1); return; }
   if (low === 'l' && e.shiftKey && entered) { $('btn-layers').click(); return; }
+  if (e.key === '?' && !e.repeat) { showHelp(); return; }
   const k = KEYMAP[low];
   if (!k) return;
   e.preventDefault();
@@ -713,6 +732,19 @@ function showEtee() {
 }
 
 const SOURCE = { home: 'Going home', 'gate:go_home': 'Going home (gated)', operator: 'Operator (Etee / keys)', '/twin/cmd_vel': 'GUI / velocity interface', none: 'Idle' };
+function showObjectCount(objs) {
+  const el = $('m-objects');
+  if (!el) return;
+  const ids = new Set((objs || []).map((o) => String(o.id)).filter((id) => id !== 'safety_floor' && id !== 'board'));
+  let wp3 = 0, depth = 0, other = 0;
+  ids.forEach((id) => { if (id.startsWith('wp3_')) wp3 += 1; else if (id.startsWith('obj_')) depth += 1; else other += 1; });
+  const parts = [];
+  if (wp3) parts.push(`${wp3} WP3`);
+  if (depth) parts.push(`${depth} depth`);
+  if (other) parts.push(`${other} other`);
+  el.textContent = ids.size ? `${ids.size} (${parts.join(', ')})` : 'none';
+  el.title = [...ids].sort().map(niceName).join(', ');
+}
 function niceName(id) {
   const s = String(id);
   if (s.startsWith('obj_')) return `object ${s.slice(4)}`;
@@ -804,13 +836,23 @@ setInterval(() => {
 
 function setPill(id, cls) { const p = $(id); p.classList.remove('ok', 'warn', 'bad'); p.classList.add(cls); }
 function toast(text, cls = '') {
+  if ([...$('toasts').children].some((t) => t.textContent === text)) return;
   const el = document.createElement('div');
   el.className = `toast ${cls}`; el.textContent = text;
   $('toasts').appendChild(el);
   setTimeout(() => el.remove(), 4000);
 }
 function log(html) {
+  const top = $('log').firstChild;
+  if (top && top.dataset.msg === html) {
+    const n = Number(top.dataset.n || 1) + 1;
+    top.dataset.n = n;
+    top.querySelector('span').innerHTML = `${html} <b>×${n}</b>`;
+    top.querySelector('time').textContent = new Date().toLocaleTimeString();
+    return;
+  }
   const li = document.createElement('li');
+  li.dataset.msg = html;
   li.innerHTML = `<span>${html}</span><time>${new Date().toLocaleTimeString()}</time>`;
   $('log').prepend(li);
   while ($('log').children.length > 40) $('log').lastChild.remove();

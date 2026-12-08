@@ -289,19 +289,26 @@ def note_wp3_health(node, data) -> None:
         return
     if not isinstance(d, dict):
         return
-    node.rc_wp3_health = {'t_wall': time.time(), 'camera_health': d.get('camera_health'),
-                          'calibration_epoch': d.get('calibration_epoch'), 'status': d.get('status')}
-    key = (d.get('fallback_mode'), d.get('primary_role'), d.get('calibration_epoch'))
-    tr = node.__dict__.setdefault('rc_transitions', [])
-    if not tr or tr[-1]['key'] != list(key):
-        tr.append({'t_wall': round(time.time(), 3), 'key': list(key), 'fallback_mode': key[0], 'primary_role': key[1],
-                   'calibration_epoch': key[2]})
-        del tr[:-200]
+    lock = getattr(node, '_rc_lock', None)
+    with (lock if lock is not None else threading.Lock()):
+        node.rc_wp3_health = {'t_wall': time.time(), 'camera_health': d.get('camera_health'),
+                              'calibration_epoch': d.get('calibration_epoch'), 'status': d.get('status'),
+                              'advisory_mode': (d.get('gpu_telemetry') or {}).get('advisory_mode')}
+        key = (d.get('fallback_mode'), d.get('primary_role'), d.get('calibration_epoch'))
+        tr = node.__dict__.setdefault('rc_transitions', [])
+        if not tr or tr[-1]['key'] != list(key):
+            tr.append({'t_wall': round(time.time(), 3), 'key': list(key), 'fallback_mode': key[0], 'primary_role': key[1],
+                       'calibration_epoch': key[2]})
+            del tr[:-200]
 
 
 def run_summary(node) -> dict[str, Any]:
     """Compact run summary from telemetry the server already has (manifest, calib session, WP3 health, health)."""
-    st = rc_state(getattr(node, 'calib_session_text', None))
+    lock = getattr(node, '_rc_lock', None)
+    with (lock if lock is not None else threading.Lock()):
+        st = rc_state(getattr(node, 'calib_session_text', None))
+        wh = dict(getattr(node, 'rc_wp3_health', None) or {})
+        tr_snap = list(getattr(node, 'rc_transitions', []))
     manifest = {}
     mp = os.environ.get('TWIN_RUN_MANIFEST', '')
     if mp and os.path.isfile(mp):
@@ -317,7 +324,6 @@ def run_summary(node) -> dict[str, Any]:
     except Exception:                                      # noqa: BLE001
         twin_commit = None
     sess = st.get('calib_session') or {}
-    wh = getattr(node, 'rc_wp3_health', None) or {}
     return {
         'schema': 'twin_run_summary_v1', 'generated_wall': round(time.time(), 3),
         'commits': {'twin': twin_commit, 'wp3': manifest.get('wp3_commit'), 'wp3_branch': manifest.get('wp3_branch')},
@@ -328,7 +334,7 @@ def run_summary(node) -> dict[str, Any]:
                                                          'started', 'updated', 'history')} if sess else None,
         'camera_health': wh.get('camera_health') if wh else 'WP3 health not received',
         'wp3_calibration_epoch': wh.get('calibration_epoch'),
-        'fallback_transitions': getattr(node, 'rc_transitions', []),
+        'fallback_transitions': tr_snap,
         'twin_health': node.health.snapshot() if getattr(node, 'health', None) else None,
     }
 
@@ -424,10 +430,12 @@ class SceneNode(Node):
         self.create_subscription(String, '/twin/table_calibration',
                                  lambda m: self._fwd_json('/twin/table_calibration', {'data': m.data}), qos_tl)
         # RC 4 Dec: the launcher's wizard/calibration session is the single source of truth the GUI renders
+        self._rc_lock = threading.Lock()
         self.calib_session_text = None
 
         def _on_session(m):
-            self.calib_session_text = m.data
+            with self._rc_lock:
+                self.calib_session_text = m.data
             self._fwd_json('/twin/calib_session', {'data': m.data})
         self.create_subscription(String, '/twin/calib_session', _on_session, qos_tl)
         for tname in (
@@ -908,8 +916,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == '/rc_state.json':
-            # Mode comes from the backend (twin.sh exports TWIN_MODE / TWIN_RUN_MANIFEST), never guessed by the page.
-            return self.send_json(rc_state(NODE.calib_session_text))
+            with NODE._rc_lock:
+                snap = NODE.calib_session_text
+            return self.send_json(rc_state(snap))
         if path == '/record/start':
             return self.send_json({'recording': True, 'file': NODE.recorder.start()})
         if path == '/record/stop':
@@ -977,7 +986,10 @@ def main():
 
     rclpy.init()
     NODE = SceneNode(PC_HUB, ROS_HUB, transform_cloud_world=args.transform_cloud_world)
-    threading.Thread(target=rclpy.spin, args=(NODE,), daemon=True).start()
+    from rclpy.executors import MultiThreadedExecutor
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(NODE)
+    threading.Thread(target=executor.spin, daemon=True).start()
     pc_srv = _run_dedicated_ws_port(args.pc_port, PC_HUB, bind=args.bind) if args.pc_port > 0 else None
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())

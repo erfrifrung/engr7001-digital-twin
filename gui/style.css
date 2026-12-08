@@ -397,3 +397,5 @@ body.splash-on main { inset: 0; }
 .rc-session button { border: 0; border-radius: 980px; padding: 6px 16px; background: #0071e3; color: #fff; font-weight: 600; cursor: pointer; }
 .rc-session button.ghost { background: #30363d; }
 .rc-session .rc-ts, .rc-session .rc-wait { color: #8b949e; font-size: 12px; margin-left: 6px; }
+
+#gpu-badge.stale { opacity: 0.55; }   /* 8 Dec: WP3 health has gone quiet */

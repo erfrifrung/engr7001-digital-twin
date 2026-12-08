@@ -501,6 +501,37 @@ export class TwinScene {
     }
   }
 
+  _cleanCloud(pkt, n, cell = 0.012, minConf = 0.2, minNeighbours = 4) {
+    const pos = pkt.pos, conf = pkt.conf;
+    const key = (x, y, z) => ((x + 1024) * 2048 + (y + 1024)) * 2048 + (z + 1024);
+    const ix = new Int32Array(n), iy = new Int32Array(n), iz = new Int32Array(n);
+    const counts = new Map();
+    for (let i = 0; i < n; i++) {
+      if (conf[i] < minConf) { ix[i] = 0x7fffffff; continue; }
+      ix[i] = Math.floor(pos[3 * i] / cell); iy[i] = Math.floor(pos[3 * i + 1] / cell); iz[i] = Math.floor(pos[3 * i + 2] / cell);
+      const k = key(ix[i], iy[i], iz[i]);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    let m = 0;
+    for (let i = 0; i < n; i++) {
+      if (ix[i] === 0x7fffffff) continue;
+      let s = 0;
+      for (let dx = -1; dx <= 1 && s <= minNeighbours; dx++)
+        for (let dy = -1; dy <= 1 && s <= minNeighbours; dy++)
+          for (let dz = -1; dz <= 1; dz++) s += counts.get(key(ix[i] + dx, iy[i] + dy, iz[i] + dz)) || 0;
+      if (s <= minNeighbours) continue;            // s includes the point itself
+      for (let j = 0; j < 3; j++) {
+        this._pcPos[3 * m + j] = pos[3 * i + j];
+        this._pcCol[3 * m + j] = pkt.col[3 * i + j];
+        this._pcNrm[3 * m + j] = pkt.nrm[3 * i + j];
+      }
+      this._pcConf[m] = conf[i];
+      m++;
+    }
+    this.pcCleanStats = { in: n, out: m };
+    return m;
+  }
+
   updatePointCloud(pkt) {
     if (!pkt) return;
     if (!pkt.frameWorld) {
@@ -511,13 +542,20 @@ export class TwinScene {
       this.envGroup.position.set(0, 0, 0);
       this.envGroup.quaternion.identity();
     }
-    const nPts = Math.min(pkt.n | 0, this._maxCloudPts);
-    if (nPts > 0) {
+    let nPts = Math.min(pkt.n | 0, this._maxCloudPts);
+    const isMesh = pkt.mode === 'mesh' && pkt.indices && pkt.indices.length > 0 && this.envRenderMode === 'mesh';
+    if (nPts > 0 && !isMesh && this.pcCleanup !== false) {
+      // Splats only (mesh indices must keep every vertex): drop flying pixels and speckle. A point stays when its
+      // fused confidence is not tiny AND enough other points lie within ~1.5 cm (3x3x3 cells of 12 mm).
+      nPts = this._cleanCloud(pkt, nPts);
+    } else if (nPts > 0) {
       const f3 = nPts * 3;
       this._pcPos.set(pkt.pos.subarray(0, f3), 0);
       this._pcCol.set(pkt.col.subarray(0, f3), 0);
       this._pcNrm.set(pkt.nrm.subarray(0, f3), 0);
       this._pcConf.set(pkt.conf.subarray(0, nPts), 0);
+    }
+    if (nPts > 0) {
       this._attrPos.needsUpdate = true;
       this._attrCol.needsUpdate = true;
       this._attrNrm.needsUpdate = true;

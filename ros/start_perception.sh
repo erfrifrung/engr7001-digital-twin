@@ -11,7 +11,7 @@ TABLE_YAW="${TABLE_YAW:-180}"
 cd "$(dirname "$0")"
 # FastDDS SHM profile + ROCm libraries must be in the environment before any node starts
 source ./perception_env.sh
-LIVE=0; MANUAL=0; AUTO_CALIB=0; MOCK=1; PERCEPTION="wp3"; MOCK_ARGS=(); BRIDGE_ARGS=(); MAX_POSE_AGE_MS=0
+LIVE=0; MANUAL=0; AUTO_CALIB=0; WAIT_CALIB=0; MOCK=1; PERCEPTION="wp3"; MOCK_ARGS=(); BRIDGE_ARGS=(); DEPTH_ARGS=(); MAX_POSE_AGE_MS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --live) LIVE=1 ;;
@@ -20,6 +20,8 @@ while [[ $# -gt 0 ]]; do
     --hybrid) LIVE=1; PERCEPTION="hybrid" ;;
     --manual-table) MANUAL=1 ;;
     --auto-calibrate) AUTO_CALIB=1 ;;
+    --wait-for-calibration) WAIT_CALIB=1 ;;
+    --min-object-mm) DEPTH_ARGS+=(--min-height-mm "${2:-10}"); shift ;;
     --no-mock) MOCK=0 ;;
     --max-pose-age-ms) MAX_POSE_AGE_MS="${2:?missing pose-age limit}"; shift ;;
     --board-thickness-mm) shift ;;
@@ -71,11 +73,11 @@ sleep 1
 
 case "$PERCEPTION" in
   depth)
-    python3 depth_objects.py --clear-wp3 & pids+=($!)
+    python3 depth_objects.py --clear-wp3 "${DEPTH_ARGS[@]}" & pids+=($!)
     ;;
   hybrid)
     python3 wp3_scene_bridge.py --remove-demo-block "${BRIDGE_ARGS[@]}" & pids+=($!)
-    python3 depth_objects.py --hybrid & pids+=($!)
+    python3 depth_objects.py --hybrid "${DEPTH_ARGS[@]}" & pids+=($!)
     ;;
   *)
     python3 wp3_scene_bridge.py --remove-demo-block --clear-depth-objects "${BRIDGE_ARGS[@]}" & pids+=($!)

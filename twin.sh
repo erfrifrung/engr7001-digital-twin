@@ -12,6 +12,10 @@ DEFAULT_LIVE_PERCEPTION="wp3"   # Default live perception source: wp3 | depth | 
 #   bash twin.sh --replay BAG [--gpu ..]  = ISOLATED replay: simulated arm only, private domain, bag -> WP3 V4
 #   bash twin.sh --auto-calibrate         = active self-calibration through MotionGate (sim-validated 8-pose set)
 #   --wp3-blocks / --live-depth / --hybrid  aliases for --perception wp3|depth|hybrid
+#   --pc-detail normal|high               3-camera point cloud detail (high: full-res, 2/5 mm voxels, 120k points)
+#   --wp3-profile jenga|wood              WP3 block model: jenga (default) or wood (45 mm cubes, safety ON)
+#   --min-object-mm N                     depth|hybrid: smallest object height above table/board (default 10)
+#   --no-temporal-skip                    WP3 recomputes every frame even when still
 #   --manual-table  --board-thickness-mm MM  --speed M_S  --rviz  --no-mock
 #   --bind ADDR --allow-origin HOST --rosbridge --etee-bind ADDR --etee-allow-ip IP
 #   --gui-port P --pc-port P --etee-port P --rosbridge-port P --allow-wp3-bootstrap
@@ -32,7 +36,7 @@ BIND="127.0.0.1"; ORIGINS=(); ROSBRIDGE=0
 ETEE_BIND="127.0.0.1"; ETEE_ALLOW_IPS=()
 GUI_PORT=8000; PC_PORT=9091; ETEE_PORT=5005; ROSBRIDGE_PORT=9090
 ALLOW_WP3_BOOTSTRAP=0
-WP3_ADVISORY_MODE=off
+WP3_ADVISORY_MODE=""
 WP3_CROSS_VIEW_MAX_SKEW_S=0.070
 WP3_PLANE_MAX_OFFSET_MM=15.0
 WP3_STITCH_MIN_PERIOD_S=2.0
@@ -42,7 +46,11 @@ SEMANTIC_WEIGHTS="${WP3_SEMANTIC_WEIGHTS:-}"
 VISUAL_PROMPTS="${WP3_VISUAL_PROMPTS:-}"
 SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
 NO_HAND_SLOWDOWN=0
+PC_DETAIL=normal
+WP3_PROFILE=jenga
 FIXED_WRIST=0
+MIN_OBJECT_MM=""
+TEMPORAL_SKIP=on
 
 die() { printf '\033[1;31m[twin] %s\033[0m\n' "$*" >&2; [ -n "${RUNLOG:-}" ] && echo "FATAL: $*" >> "$RUNLOG"; exit 1; }
 need() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
@@ -88,6 +96,10 @@ while [ $# -gt 0 ]; do
     --semantic-prompts) need "$@"; SEMANTIC_PROMPTS="$2"; shift ;;
     --no-hand-slowdown) NO_HAND_SLOWDOWN=1 ;;
     --fixed-wrist) FIXED_WRIST=1 ;;
+    --pc-detail) need "$@"; PC_DETAIL="$2"; shift ;;
+    --wp3-profile) need "$@"; WP3_PROFILE="$2"; shift ;;
+    --min-object-mm) need "$@"; MIN_OBJECT_MM="$2"; shift ;;
+    --no-temporal-skip) TEMPORAL_SKIP=off ;;
     --rviz) RVIZ=1 ;;
     --cleanup) DO_CLEANUP=1 ;;
     -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
@@ -123,6 +135,18 @@ fi
 [ -z "$MODE" ] && MODE=sim
 case "$GPU_MODE" in auto|on|off) ;; *) die "--gpu expects auto|on|off" ;; esac
 case "$PERCEPTION" in wp3|depth|hybrid) ;; *) die "--perception expects wp3|depth|hybrid" ;; esac
+case "$PC_DETAIL" in normal|high) ;; *) die "--pc-detail expects normal|high" ;; esac
+case "$WP3_PROFILE" in jenga|wood) ;; *) die "--wp3-profile expects jenga|wood" ;; esac
+if [ -n "$MIN_OBJECT_MM" ]; then
+  python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 3.0 <= v <= 100.0 else 1)" "$MIN_OBJECT_MM" 2>/dev/null \
+    || die "--min-object-mm expects a number of mm between 3 and 100"
+fi
+if [ -z "$WP3_ADVISORY_MODE" ]; then
+  if [ "$PC_DETAIL" = high ]; then WP3_ADVISORY_MODE=on
+  elif [ $LIVE = 1 ] || [ -n "$REPLAY" ]; then WP3_ADVISORY_MODE=throttled
+  else WP3_ADVISORY_MODE=off; fi
+fi
+case "$WP3_ADVISORY_MODE" in off|throttled|on) ;; *) die "--advisory-mode expects off|throttled|on" ;; esac
 
 if [ "$ETEE_BIND" != "127.0.0.1" ] && [ "$ETEE_BIND" != "localhost" ] && [ "$ETEE_BIND" != "::1" ]; then
   [ ${#ETEE_ALLOW_IPS[@]} -gt 0 ] || die "refusing non-loopback --etee-bind $ETEE_BIND without --etee-allow-ip"
@@ -236,7 +260,15 @@ if [ $LIVE = 1 ] && [ -z "$REPLAY" ] && [ $MANUAL_TABLE = 0 ] && [ $AUTO_CALIB =
     || die "--live needs a VALIDATED ros/wp3_table_tf.yaml. Calibrate first (--calibrate / --auto-calibrate) or pass --manual-table."
 fi
 
-ros2 node list 2>/dev/null | grep -q '/move_group$' && die "a move_group is already running on domain $ROS_DOMAIN_ID. Stop it (bash twin.sh --cleanup if it was ours)."
+if ros2 node list 2>/dev/null | grep -q '/move_group$'; then
+  mg_gone=0
+  for i in $(seq 1 10); do
+    ros2 node list --no-daemon --spin-time 1 2>/dev/null | grep -q '/move_group$' || { mg_gone=1; break; }
+    [ $i = 1 ] && say "a move_group is listed on domain $ROS_DOMAIN_ID: checking it is really running (up to 20 s) ..."
+    sleep 1
+  done
+  [ $mg_gone = 1 ] || die "a move_group is already running on domain $ROS_DOMAIN_ID. Stop it (bash twin.sh --cleanup if it was ours)."
+fi
 
 CHECK_PORTS=("$GUI_PORT" "$PC_PORT" "$ETEE_PORT")
 [ $ROSBRIDGE = 1 ] && CHECK_PORTS+=("$ROSBRIDGE_PORT")
@@ -292,6 +324,21 @@ stop_all() {
 }
 trap stop_all EXIT INT TERM
 alive() { kill -0 "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------- 0. RealSense cameras (live only; Publisher-count guarded)
+if [ $LIVE = 1 ] && [ -z "$REPLAY" ]; then
+  if [ -n "$WP3_DIR" ] && [ -f "$WP3_DIR/scripts/start_camera.sh" ]; then
+    declare -A SERIAL=([wrist]="${WRIST_SERIAL:-243222076754}" [tripod]="${TRIPOD_SERIAL:-244222070837}" [third]="${THIRD_SERIAL:-317222074678}")
+    for cam in wrist tripod third; do
+      if ros2 topic info "/perception/$cam/color/camera_info" 2>/dev/null | grep -q 'Publisher count: [1-9]'; then
+        say "camera: $cam already publishing"; continue
+      fi
+      spawn "camera_$cam" "camera_$cam.log" bash "$WP3_DIR/scripts/start_camera.sh" "$cam" "${SERIAL[$cam]}"
+    done
+  else
+    warn "no WP3 checkout: cameras not started (start them with WP3 scripts/start_camera.sh)"
+  fi
+fi
 
 # ---------------------------------------------------------------- 1. arm + MoveIt
 RVIZ_ARG="show_rviz:=$([ $RVIZ = 1 ] && echo true || echo false)"
@@ -369,14 +416,29 @@ source "$ROS/perception_env.sh"
 
 # ---------------------------------------------------------------- 3. WP3 live / replay (when perception uses wp3 or hybrid)
 if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] || [ -n "$REPLAY" ]; }; then
+  say "WP3 advisory mode: $WP3_ADVISORY_MODE (pc-detail=$PC_DETAIL, profile=$WP3_PROFILE)"
   WP3_ARGS=(--v4 on --gpu "$GPU_MODE" --third-ns /perception/third --save-dir "$LOGS/wp3_live"
     --advisory-mode "$WP3_ADVISORY_MODE" --cross-view-max-skew-s "$WP3_CROSS_VIEW_MAX_SKEW_S" --plane-max-offset-mm "$WP3_PLANE_MAX_OFFSET_MM"
-    --stitch-min-period-s "$WP3_STITCH_MIN_PERIOD_S" --semantic-min-period-s "$WP3_SEMANTIC_MIN_PERIOD_S")
+    --stitch-min-period-s "$WP3_STITCH_MIN_PERIOD_S" --semantic-min-period-s "$WP3_SEMANTIC_MIN_PERIOD_S"
+    --temporal-skip "$TEMPORAL_SKIP")
+  export WP3_STITCH_HZ="${WP3_STITCH_HZ:-10}"
+  if [ "$PC_DETAIL" = high ]; then
+    export WP3_STITCH_STRIDE=1 WP3_STITCH_VOXEL_ROI_MM=2 WP3_STITCH_VOXEL_ENV_MM=5 WP3_STITCH_MAX_POINTS=120000
+    say "point cloud detail: high (full resolution, 2 mm / 5 mm voxels, up to 120k points)"
+  fi
   [ -n "$SEMANTIC_WEIGHTS" ] && WP3_ARGS+=(--semantic-weights "$SEMANTIC_WEIGHTS")
   [ -n "$VISUAL_PROMPTS" ] && WP3_ARGS+=(--visual-prompts "$VISUAL_PROMPTS")
   [ -n "$SEMANTIC_PROMPTS" ] && WP3_ARGS+=(--semantic-prompts "$SEMANTIC_PROMPTS")
-  [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ] && \
+  WOOD_CFG="$WP3_DIR/ros2_ws/src/wp3_live_perception/config/wooden_cubes_live.json"
+  if [ "$WP3_PROFILE" = wood ]; then
+    if [ -f "$WOOD_CFG" ]; then
+      WP3_ARGS+=(--config "$WOOD_CFG"); say "WP3 profile: wooden cubes ($WOOD_CFG)"
+    else
+      warn "--wp3-profile wood: $WOOD_CFG not found: using the Jenga profile"
+    fi
+  elif [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ]; then
     WP3_ARGS+=(--config "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json")
+  fi
   if [ -n "$REPLAY" ]; then
     # The bag holds the REAL arm's /joint_states and /tf; they would fight the simulated arm, so they are
     # never replayed (/tf_static, cameras and IMU still are).
@@ -394,6 +456,7 @@ if [ $LIVE = 1 ] && { [ "$PERCEPTION" = "wp3" ] || [ "$PERCEPTION" = "hybrid" ] 
       die "WP3 live node stopped (see $LOGS/wp3_live.log)"
     fi
     grep -h -m1 "V4 backend" "$LOGS/wp3_live.log" 2>/dev/null | sed 's/^/backend: /' >> "$RUNLOG" || true
+    grep -h -m1 -E "stitcher runs in its own process|stitch process could not start" "$LOGS/wp3_live.log" 2>/dev/null | sed 's/^/stitch: /' >> "$RUNLOG" || true
     grep -q "FALLBACK" "$LOGS/wp3_live.log" 2>/dev/null && warn "WP3 V4 is running on CPU fallback (--gpu auto)"
   fi
 fi
@@ -419,6 +482,8 @@ PERC_FLAGS=(--perception "$PERCEPTION")
 [ $LIVE = 1 ] && PERC_FLAGS+=(--live --max-pose-age-ms "$WP3_MAX_POSE_AGE_MS")
 [ $MANUAL_TABLE = 1 ] && PERC_FLAGS+=(--manual-table)
 [ $AUTO_CALIB = 1 ] && PERC_FLAGS+=(--auto-calibrate)
+[ $CALIBRATE = 1 ] && [ $LIVE = 1 ] && PERC_FLAGS+=(--wait-for-calibration)
+[ -n "$MIN_OBJECT_MM" ] && PERC_FLAGS+=(--min-object-mm "$MIN_OBJECT_MM")
 [ $MOCK = 1 ] && [ ${#MOCK_FLAGS[@]} -gt 0 ] && PERC_FLAGS+=("${MOCK_FLAGS[@]}")
 [ $MOCK = 0 ] && [ $LIVE = 0 ] && PERC_FLAGS+=(--no-mock)
 spawn perception perception.log bash start_perception.sh "${PERC_FLAGS[@]}"

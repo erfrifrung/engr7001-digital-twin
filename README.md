@@ -146,3 +146,7 @@ the base class (`PickPlace`) other tools build on; it reads the block pose from 
   ```powershell
   ssh -N -L 5005:127.0.0.1:5005 engr7001@192.168.1.215
   ```
+
+## Unified 8 Dec Clean-Checkout Quickstart & WP3↔Twin Contract
+
+See [docs/WP3_TWIN_CONTRACT_AND_QUICKSTART.md](docs/WP3_TWIN_CONTRACT_AND_QUICKSTART.md) for the single clean-checkout launch route, ROS 2 topic/frame/calibration contract, version comparison, and offline vs. lab verification boundary.

@@ -108,6 +108,20 @@ def fk_eef(q):
     return T
 
 
+
+def cal_pose(path):
+    """Read Step A recorded arm joint angles from current_board_tf.json, falling back to HOME_Q."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            d = json.load(f)
+        jp = d.get('joint_positions')
+        if isinstance(jp, (list, tuple)) and len(jp) >= 6:
+            return np.array([float(v) for v in jp[:6]], dtype=float), True
+    except Exception:
+        pass
+    return np.array(HOME_Q, dtype=float), False
+
+
 def mount_from_home(T_world_eef_home, T_world_table, T_table_wrist):
     """link_eef -> wrist_link from the end link at Home and the board calibration (pure maths, tested offline)."""
     return np.linalg.inv(T_world_eef_home) @ T_world_table @ T_table_wrist
@@ -193,7 +207,7 @@ def main():
     log.info(f'camera positions from {args.fit}: ' + ', '.join(
         f'{l} ({"on the arm, once the table frame is known" if (l == args.wrist_link and on_arm) else TABLE})'
         for l in links))
-    T_home = fk_eef(HOME_Q)
+    T_home = fk_eef(cal_pose(board_tf)[0])
     T_world_table, mount, waited_logged, next_check = None, None, False, 0.0
     fit_path = os.path.abspath(args.fit)
     follow_mtime = _mtime(args.follow) if args.follow else None
