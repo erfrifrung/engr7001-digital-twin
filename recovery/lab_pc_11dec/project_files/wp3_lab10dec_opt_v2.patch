@@ -1,0 +1,1010 @@
+diff --git a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
+index 846208e..5426c9c 100644
+--- a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
++++ b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
+@@ -59,6 +59,8 @@ from wp3_live.geometry_cache import CameraModelCache, StaticTFCache  # noqa: E40
+ from wp3_live.gpu_boundary_generator import AsyncBoundaryWorker, GPUBoundaryGenerator  # noqa: E402
+ from wp3_live.gpu_env_stitcher import AsyncStitchWorker, MultiViewEnvironmentStitcher, epoch_tag  # noqa: E402
+ from wp3_live.stitch_process import make_stitch_worker
++from wp3_live.tick_worker import ProcessEpochWorker, tick_workers_from_env  # noqa: E402
++from wp3_live.shm_ingest_client import select_nearest_stamp  # noqa: E402
+ from wp3_live.advisory_process import make_advisory_workers
+ from wp3_live.shm_ingest_client import ShmIngestClient
+ from wp3_live.cpp_bridge import cpp_core_status, get_cpp_core  # noqa: E402
+@@ -304,6 +306,16 @@ class WP3LivePerceptionNode(Node):
+         self.cam_cache = CameraModelCache()
+         self.tf_cache = StaticTFCache()
+         self.temporal_cache = EpochTemporalCache()
++        # 10 Dec: opt-in out-of-process perception compute (WP3_TICK_WORKERS=1). 0 (default) = serial, unchanged.
++        self._tick_worker = None
++        if tick_workers_from_env() > 0:
++            try:
++                self._tick_worker = ProcessEpochWorker(log=lambda m: self.get_logger().warning(m))
++                self.get_logger().info("WP3_TICK_WORKERS: perception compute runs in a child process "
++                                       "(in-process fallback on startup failure, error or timeout)")
++            except Exception as e:  # noqa: BLE001
++                self.get_logger().error(f"WP3_TICK_WORKERS: could not start the tick worker ({e!r}); serial path")
++                self._tick_worker = None
+         self.dwell_gate = WristDwellGate(require_fk=self.cfg.require_fk_for_moving_wrist)
+         self.watchdog = StreamWatchdog(
+             max_age_s=self.cfg.thresholds.max_age_s,
+@@ -590,7 +602,7 @@ class WP3LivePerceptionNode(Node):
+                 np.array([g["wx"], g["wy"], g["wz"]], dtype=np.float64),
+             )
+ 
+-    def _select_pair_shm(self, role: str, now_s: float) -> tuple[dict[str, Any] | None, dict[str, Any]]:
++    def _select_pair_shm(self, role: str, now_s: float, target_stamp_ns: int | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+         client = self._shm_client
+         if client is None:
+             return None, {"status": "shm_not_configured"}
+@@ -600,7 +612,12 @@ class WP3LivePerceptionNode(Node):
+         cm_raw = client.read_camera_model(role)
+         if cm_raw is None:
+             return None, {"status": "waiting_camera_info"}
+-        meta = client.read_latest_pair_meta(role, max_skew_ms=self.cfg.thresholds.max_pair_skew_s * 1000.0)
++        meta = client.read_latest_pair_meta(
++            role,
++            max_skew_ms=self.cfg.thresholds.max_pair_skew_s * 1000.0,
++            target_stamp_ns=target_stamp_ns,
++            max_back_ns=self._cross_view_max_back_ns(),
++        )
+         if meta is None:
+             return None, {"status": "waiting_streams"}
+         rgb_d, dep_d = client.copy_pair_arrays(meta)
+@@ -656,9 +673,20 @@ class WP3LivePerceptionNode(Node):
+             "ingest": "cpp_shm",
+         }
+ 
+-    def _select_pair(self, role: str, now_s: float) -> tuple[dict[str, Any] | None, dict[str, Any]]:
++    def _cross_view_max_back_ns(self) -> int:
++        # Cross-view pairing may pick an older complete pair only within the cross-view skew budget.
++        return int(self.cfg.thresholds.max_cross_view_skew_s * 1e9)
++
++    def _select_pair(self, role: str, now_s: float, target_stamp_ns: int | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
++        """Select one complete RGB+depth pair for ``role``.
++
++        ``target_stamp_ns`` (the primary wrist exposure) enables cross-view pairing: the buffered pair
++        nearest that stamp is used instead of blindly the newest, so free-running cameras whose newest
++        frame is one period ahead of the wrist are not rejected as ``cross_view_skew``. The watchdog
++        still judges freshness of the selected frame and the skew limit is unchanged.
++        """
+         if self._use_cpp_ingest:
+-            return self._select_pair_shm(role, now_s)
++            return self._select_pair_shm(role, now_s, target_stamp_ns)
+         if self._use_cpp_ingest:
+             sel_new, _ = self._select_pair_shm(role, self._now_s())
+             return sel_new if sel_new is not None else base
+@@ -674,6 +702,8 @@ class WP3LivePerceptionNode(Node):
+             max_skew_ns = self.cfg.thresholds.max_pair_skew_s * 1e9
+             if latest_common is not None and min(latest_rgb, latest_depth) - latest_common <= max_skew_ns:
+                 h_rgb = h_dep = latest_common
++                if target_stamp_ns is not None:
++                    h_rgb = h_dep = select_nearest_stamp(common, target_stamp_ns, self._cross_view_max_back_ns())
+             else:
+                 # Preserve tolerance for inputs whose RGB and depth stamps differ.
+                 h_rgb, h_dep = min(
+@@ -866,13 +896,20 @@ class WP3LivePerceptionNode(Node):
+         now_ns = self.get_clock().now().nanoseconds
+         now_s = now_ns * 1e-9
+         wrist_sel, wrist_h = self._select_pair("wrist", now_s)
+-        side_sel, side_h = self._select_pair("side", now_s)
++        # Pair the fixed cameras to the wrist exposure (nearest buffered stamp) only while the wrist is usable;
++        # otherwise keep newest-frame selection so the side_only fallback is never pulled back in time.
++        pair_target_ns = (
++            int(wrist_sel["h_rgb"])
++            if wrist_sel is not None and wrist_sel.get("is_fresh") and not wrist_sel.get("is_frozen")
++            else None
++        )
++        side_sel, side_h = self._select_pair("side", now_s, pair_target_ns)
+ 
+         third_sel = None
+         cam_health = {"wrist": wrist_h, "side": side_h}
+         sels = [wrist_sel, side_sel]
+         if self.third_ns:
+-            third_sel, third_h = self._select_pair("third", now_s)
++            third_sel, third_h = self._select_pair("third", now_s, pair_target_ns)
+             cam_health["third"] = third_h
+             sels.append(third_sel)
+         pair_sig = tuple(sel["h_rgb"] if sel is not None else -1 for sel in sels)
+@@ -939,18 +976,34 @@ class WP3LivePerceptionNode(Node):
+             wrist_vi = None if "wrist" in calib_rejected else wrist_vi
+             side_vi = None if "side" in calib_rejected else side_vi
+             third_vi = None if "third" in calib_rejected else third_vi
+-        epoch = run_perception_epoch(
+-            wrist=wrist_vi,
+-            side=side_vi,
++        epoch_kw = dict(
+             config=self.cfg,
+             policy=self.policy,
+             dwell=dwell,
+             robot_links=robot_links,
+             epoch_id=self._epoch_id,
+             external_masks=ext_masks,
+-            temporal_cache=self.temporal_cache,
+-            third=third_vi,
+         )
++        epoch = None
++        tw = self._tick_worker
++        if tw is not None:
++            epoch = tw.compute(wrist=wrist_vi, side=side_vi, third=third_vi, **epoch_kw)
++            if epoch is None and tw.state == "failed":
++                # permanent fallback: the child's temporal state is gone, so start the in-process cache clean
++                self.temporal_cache = EpochTemporalCache()
++                self._last_gpu_telemetry["tick_worker"] = tw.telemetry()
++                self._tick_worker = None
++                tw.stop()
++            elif epoch is not None and self._epoch_id % 30 == 0:
++                self._last_gpu_telemetry["tick_worker"] = tw.telemetry()
++        if epoch is None:
++            epoch = run_perception_epoch(
++                wrist=wrist_vi,
++                side=side_vi,
++                temporal_cache=self.temporal_cache,
++                third=third_vi,
++                **epoch_kw,
++            )
+         if calib_rejected:
+             epoch.evidence_log["calibration_rejected"] = list(calib_rejected)
+             if epoch.status == "no_valid_stream":
+@@ -1191,6 +1244,9 @@ class WP3LivePerceptionNode(Node):
+         if getattr(self, "_mask_worker", None) is not None:
+             self._mask_worker.stop()
+             self._mask_worker = None
++        if getattr(self, "_tick_worker", None) is not None:
++            self._tick_worker.stop()
++            self._tick_worker = None
+         if getattr(self, "_env_stitcher", None) is not None:
+             self._env_stitcher.stop()
+             self._env_stitcher = None
+diff --git a/versions/v3/scripts/bench_tick_worker.py b/versions/v3/scripts/bench_tick_worker.py
+new file mode 100644
+index 0000000..8a6ac85
+--- /dev/null
++++ b/versions/v3/scripts/bench_tick_worker.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++"""Offline micro-benchmark: serial run_perception_epoch vs the WP3_TICK_WORKERS=1 child process (10 Dec 2026).
++
++Synthetic 848x480 wrist + tripod + third frames (tests/test_tick_worker.make_scene). Two scenarios:
++  idle      - nothing else in the process: measures the IPC overhead of the worker path;
++  contended - a background Python thread does GIL-bound work, standing in for the ROS callbacks / SHM reads /
++              tracker / JSON of the live node. Reports per-tick latency AND how much background work got done.
++Usage: taskset -c 0-3 python3 scripts/bench_tick_worker.py [--ticks 150]
++"""
++from __future__ import annotations
++
++import argparse
++from pathlib import Path
++import statistics
++import sys
++import threading
++import time
++
++ROOT = Path(__file__).resolve().parents[1]
++for p in (ROOT, ROOT / "scripts", ROOT / "tests"):
++    sys.path.insert(0, str(p))
++
++from test_tick_worker import DWELL, make_cfg, make_scene  # noqa: E402
++from wp3_live.policies import run_perception_epoch  # noqa: E402
++from wp3_live.temporal_cache import EpochTemporalCache  # noqa: E402
++from wp3_live.tick_worker import ProcessEpochWorker  # noqa: E402
++
++
++def _gil_load(stop: threading.Event, counter: list) -> None:
++    while not stop.is_set():
++        x = 0
++        for i in range(2000):          # pure-Python: holds the GIL like rclpy callbacks / json.dumps do
++            x += i * i
++        counter[0] += 1
++
++
++def run(mode: str, frames, ticks: int, contended: bool, worker=None) -> dict:
++    cfg = make_cfg()
++    cache = EpochTemporalCache()
++    stop = threading.Event()
++    counter = [0]
++    thr = None
++    if contended:
++        thr = threading.Thread(target=_gil_load, args=(stop, counter), daemon=True)
++        thr.start()
++    lat = []
++    stages: dict = {}
++    t_start = time.perf_counter()
++    for i in range(ticks):
++        w, s, t = frames[i % len(frames)]
++        kw = dict(config=cfg, policy="merged_corroborated", dwell=DWELL, epoch_id=i + 1)
++        t0 = time.perf_counter()
++        ep = worker.compute(wrist=w, side=s, third=t, **kw) if mode == "worker" else None
++        if ep is None:
++            ep = run_perception_epoch(wrist=w, side=s, third=t, temporal_cache=cache, **kw)
++        lat.append((time.perf_counter() - t0) * 1000.0)
++        for k, v in ep.stage_timings_ms.items():
++            stages.setdefault(k, []).append(v)
++    wall = time.perf_counter() - t_start
++    stop.set()
++    if thr is not None:
++        thr.join()
++    lat.sort()
++    return {"p50_ms": round(statistics.median(lat), 2), "p95_ms": round(lat[int(0.95 * len(lat)) - 1], 2),
++            "ticks_per_s": round(ticks / wall, 1), "bg_work_per_s": round(counter[0] / wall, 1),
++            "stages_p50_ms": {k.replace("_ms", ""): round(statistics.median(v), 1) for k, v in stages.items()
++                              if statistics.median(v) >= 0.1}}
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--ticks", type=int, default=150)
++    a = ap.parse_args()
++    frames = make_scene(4)
++    worker = ProcessEpochWorker(job_timeout_s=5.0)
++    while not worker._check_ready():
++        time.sleep(0.05)
++    run("worker", frames, 10, False, worker)       # warm-up (camera models, ray caches, shm slots)
++    run("serial", frames, 10, False)
++    for contended in (False, True):
++        for mode in ("serial", "worker"):
++            r = run(mode, frames, a.ticks, contended, worker)
++            print(f"{'contended' if contended else 'idle':9s} {mode:6s} {r}")
++    print("worker telemetry:", worker.telemetry())
++    worker.stop()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/versions/v3/scripts/launch_live.sh b/versions/v3/scripts/launch_live.sh
+index 7214376..4543c47 100644
+--- a/versions/v3/scripts/launch_live.sh
++++ b/versions/v3/scripts/launch_live.sh
+@@ -39,15 +39,18 @@ Options:
+   --semantic-weights PATH|auto Optional YOLOE-26s-seg weights (auto -> ~/wp3_models/yoloe-26s-seg.pt if manifest exists)
+   --visual-prompts PATH        Optional JSON spec of 1-2 reference crops/bboxes for YOLOE visual prompting
+   --semantic-prompts CSV       Optional comma-separated text prompts (default: 7 tabletop/hand prompts)
++Environment: WP3_TICK_WORKERS=1 runs the per-tick perception compute in a child process (default 0 = in-process);
++  WP3_TICK_WORKER_TIMEOUT_S (default 0.12) and WP3_TICK_WORKER_STARTUP_S (default 30) bound it; any failure falls
++  back to the in-process path permanently.
+ Stop with Ctrl+C (SIGINT); Wait 1 s for JSONL flush.
+ HELP
+     exit 0
+ fi
+ 
+-export OMP_NUM_THREADS=1
+-export OPENBLAS_NUM_THREADS=1
+-export MKL_NUM_THREADS=1
+-export NUMEXPR_NUM_THREADS=1
++export OMP_NUM_THREADS=${WP3_CPU_THREADS:-1}
++export OPENBLAS_NUM_THREADS=${WP3_CPU_THREADS:-1}
++export MKL_NUM_THREADS=${WP3_CPU_THREADS:-1}
++export NUMEXPR_NUM_THREADS=${WP3_CPU_THREADS:-1}
+ export WP3_CV2_THREADS=1
+ 
+ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+diff --git a/versions/v3/tests/test_cross_view_pairing.py b/versions/v3/tests/test_cross_view_pairing.py
+new file mode 100644
+index 0000000..e0dd341
+--- /dev/null
++++ b/versions/v3/tests/test_cross_view_pairing.py
+@@ -0,0 +1,33 @@
++"""Cross-view pairing: pick the buffered frame nearest the wrist exposure, bounded by the skew budget."""
++from wp3_live.shm_ingest_client import select_nearest_stamp
++
++P = int(1e9 / 15)  # 15 fps frame period
++
++
++def test_newest_frame_one_period_ahead_pairs_with_previous_frame():
++    wrist = 1_000_000_000
++    third = [wrist + 5_000_000 - k * P for k in range(4)]  # third newest is 5 ms ahead -> fine already
++    assert select_nearest_stamp(third, wrist, 70_000_000) == wrist + 5_000_000
++    third = [wrist + P + 5_000_000 - k * P for k in range(4)]  # newest is 71.7 ms ahead -> was cross_view_skew
++    assert select_nearest_stamp(third, wrist, 70_000_000) == wrist + 5_000_000
++
++
++def test_never_goes_back_further_than_budget():
++    wrist = 1_000_000_000
++    third = [wrist + 2 * P + 5_000_000 - k * P for k in range(4)]  # 138 ms ahead; matching frame is 2 periods back
++    got = select_nearest_stamp(third, wrist, 70_000_000)
++    assert got == wrist + P + 5_000_000  # only one period back allowed; skew still > budget -> still refused
++
++
++def test_behind_target_keeps_newest_and_tie_prefers_newer():
++    wrist = 1_000_000_000
++    third = [wrist - 80_000_000 - k * P for k in range(4)]  # genuinely late stream: newest stays selected
++    assert select_nearest_stamp(third, wrist, 70_000_000) == wrist - 80_000_000
++    assert select_nearest_stamp([wrist - 10, wrist + 10], wrist, None) == wrist + 10
++    assert select_nearest_stamp([], wrist, None) is None
++
++
++def test_dict_key():
++    items = [{"h_rgb": 100}, {"h_rgb": 200}, {"h_rgb": 300}]
++    assert select_nearest_stamp(items, 190, 150, key=lambda d: d["h_rgb"])["h_rgb"] == 200
++    assert select_nearest_stamp(items, 90, 150, key=lambda d: d["h_rgb"])["h_rgb"] == 200
+diff --git a/versions/v3/tests/test_tick_worker.py b/versions/v3/tests/test_tick_worker.py
+new file mode 100644
+index 0000000..c9f736f
+--- /dev/null
++++ b/versions/v3/tests/test_tick_worker.py
+@@ -0,0 +1,205 @@
++"""10 Dec 2026: out-of-process perception tick (WP3_TICK_WORKERS=1) gives the same outputs as the serial path,
++and falls back cleanly (None -> caller runs serial) when the child dies or times out."""
++from __future__ import annotations
++
++from pathlib import Path
++import os
++import signal
++import sys
++import time
++
++import numpy as np
++import pytest
++
++IMPL_ROOT = Path(__file__).resolve().parents[1]
++for p in (IMPL_ROOT, IMPL_ROOT / "scripts"):
++    if str(p) not in sys.path:
++        sys.path.insert(0, str(p))
++
++from wp3_live.config import preset_config  # noqa: E402
++from wp3_live.dwell_gate import DwellStatus  # noqa: E402
++from wp3_live.geometry_cache import CameraModelCache  # noqa: E402
++from wp3_live.policies import ViewInput, run_perception_epoch  # noqa: E402
++from wp3_live.temporal_cache import EpochTemporalCache  # noqa: E402
++from wp3_live import tick_worker as tw  # noqa: E402
++from run_printed_jenga_suite import render_synthetic_scene  # noqa: E402
++
++
++def make_848_cameras(cache: CameraModelCache):
++    """Wrist + two fixed views at the live 848x480 resolution (D435 intrinsics scaled)."""
++    Kw = np.array([[608.0, 0.0, 424.0], [0.0, 608.0, 240.0], [0.0, 0.0, 1.0]])
++    cam_w = cache.get("wrist", 848, 480, Kw, np.zeros(5), "wrist_color_optical_frame", 0.001)
++    Tw = np.array([[1.0, 0, 0, 0], [0, -1.0, 0, 0], [0, 0, -1.0, 0.45], [0, 0, 0, 1.0]])
++    Ks = np.array([[606.26, 0.0, 424.0], [0.0, 606.26, 240.0], [0.0, 0.0, 1.0]])
++    cams = []
++    for name, pos in (("tripod", (-0.38, -0.38, 0.37)), ("third", (0.38, -0.38, 0.37))):
++        cam = cache.get(name, 848, 480, Ks, np.zeros(5), f"{name}_color_optical_frame", 0.001)
++        pos_s = np.array(pos)
++        fwd = -pos_s / np.linalg.norm(pos_s)
++        right = np.cross(fwd, [0.0, 0.0, 1.0]); right /= np.linalg.norm(right)
++        down = np.cross(fwd, right); down /= np.linalg.norm(down)
++        Ts = np.eye(4); Ts[:3, 0] = right; Ts[:3, 1] = down; Ts[:3, 2] = fwd; Ts[:3, 3] = pos_s
++        cams.append((cam, Ts))
++    return cam_w, Tw, cams
++
++
++BLOCKS = [
++    {"cx": 0.0, "cy": y, "z0": 0.0, "z1": 0.015, "L": 0.075, "W": 0.025, "yaw_rad": 0.0} for y in (-0.0125, 0.0125)
++] + [{"cx": 0.09, "cy": 0.05, "z0": 0.0, "z1": 0.015, "L": 0.075, "W": 0.025, "yaw_rad": 0.6}]
++SEAMS = [{"p0": (-0.037, 0.0), "p1": (0.037, 0.0), "z": 0.015, "half_w_m": 0.0009}]
++
++
++def make_scene(n_frames: int = 3):
++    """List of (wrist, side, third) ViewInput triples at 848x480 (fresh arrays per frame, like the live decode)."""
++    cache = CameraModelCache()
++    cam_w, Tw, ((cam_s, Ts), (cam_t, Tt)) = make_848_cameras(cache)
++    rgb_w, depth_w, rgb_s, depth_s = render_synthetic_scene(cam_w, Tw, cam_s, Ts, BLOCKS, seams_top=SEAMS)
++    _, _, rgb_t, depth_t = render_synthetic_scene(cam_w, Tw, cam_t, Tt, BLOCKS, seams_top=SEAMS)
++    rng = np.random.default_rng(11)
++    frames = []
++    for i in range(n_frames):
++        ts = 1_000_000_000 + i * 33_000_000
++
++        def jit(d):
++            if d.dtype == np.uint16:
++                return np.clip(d.astype(np.int32) + rng.integers(-1, 2, d.shape), 0, 65535).astype(np.uint16)
++            return (d + rng.normal(0, 0.0005, d.shape)).astype(d.dtype)
++        frames.append((
++            ViewInput("wrist", cam_w, rgb_w.copy(), jit(depth_w), Tw, ts, ts),
++            ViewInput("tripod", cam_s, rgb_s.copy(), jit(depth_s), Ts, ts, ts),
++            ViewInput("third", cam_t, rgb_t.copy(), jit(depth_t), Tt, ts, ts),
++        ))
++    return frames
++
++
++def make_cfg():
++    cfg = preset_config("printed_jenga")
++    cfg.calib_epoch = "tick_worker_test"
++    cfg.require_fk_for_moving_wrist = False
++    return cfg
++
++
++DWELL = DwellStatus(True, True, True, True, 0.0, 0.1, 0.2, 85.0, "ok")
++
++
++def _diff(a, b, path="epoch", out=None) -> list:
++    """Structural deep comparison (arrays exact, NaN == NaN); ignores wall-clock timings and lazy caches."""
++    if out is None:
++        out = []
++    if hasattr(a, "__dict__") and not isinstance(a, np.ndarray) and type(a).__module__.startswith("wp3_live"):
++        if type(a) is not type(b):
++            out.append((path, "type", type(a), type(b)))
++            return out
++        a, b = vars(a), vars(b)
++    if isinstance(a, dict):
++        if not isinstance(b, dict) or set(a) != set(b):
++            out.append((path, "keys"))
++            return out
++        for k in a:
++            if k in ("stage_timings_ms", "_gray"):
++                continue
++            _diff(a[k], b[k], f"{path}.{k}", out)
++    elif isinstance(a, (list, tuple)):
++        if not isinstance(b, (list, tuple)) or len(a) != len(b):
++            out.append((path, "len"))
++        else:
++            for i, (x, y) in enumerate(zip(a, b)):
++                _diff(x, y, f"{path}[{i}]", out)
++    elif isinstance(a, np.ndarray):
++        if not isinstance(b, np.ndarray) or a.shape != b.shape or a.dtype != b.dtype or not np.array_equal(
++                a, b, equal_nan=a.dtype.kind in "fc"):
++            out.append((path, "array"))
++    elif isinstance(a, float) and isinstance(b, float) and a != a and b != b:
++        pass
++    elif a != b:
++        out.append((path, a, b))
++    return out
++
++
++@pytest.fixture(scope="module")
++def worker():
++    w = tw.ProcessEpochWorker(log=lambda m: None, job_timeout_s=10.0)
++    t0 = time.monotonic()
++    while not w._check_ready():
++        assert w.state == "starting", w.failed
++        assert time.monotonic() - t0 < 30
++        time.sleep(0.05)
++    yield w
++    w.stop()
++
++
++@pytest.mark.parametrize("policy", ["merged_corroborated", "whole_partition_mv"])
++def test_process_epoch_matches_serial(worker, policy):
++    cfg = make_cfg()
++    frames = make_scene(3)
++    worker.reset_cache()
++    cache = EpochTemporalCache()
++    n_poses = 0
++    for i, (w, s, t) in enumerate(frames):
++        kw = dict(config=cfg, policy=policy, dwell=DWELL, robot_links=None, epoch_id=i + 1, external_masks=None)
++        serial = run_perception_epoch(wrist=w, side=s, third=t, temporal_cache=cache, **kw)
++        par = worker.compute(wrist=w, side=s, third=t, **kw)
++        assert par is not None, worker.failed
++        assert par.status == serial.status == "ok"
++        assert _diff(par, serial) == []
++        # the overlay contexts re-attach to the parent's own frames (no pixel copy through the pipe)
++        assert par.primary_img_ctx.rgb_img is w.rgb_img
++        n_poses += len(serial.poses)
++    assert n_poses > 0
++
++
++def test_side_only_and_missing_views_match(worker):
++    cfg = make_cfg()
++    (w, s, t), = make_scene(1)
++    for views in ({"wrist": None, "side": s, "third": None}, {"wrist": None, "side": None, "third": None}):
++        kw = dict(config=cfg, policy="merged_corroborated", dwell=None, epoch_id=7)
++        serial = run_perception_epoch(**views, temporal_cache=EpochTemporalCache(), **kw)
++        worker.reset_cache()
++        par = worker.compute(**views, **kw)
++        assert par is not None
++        assert _diff(par, serial) == []
++
++
++def test_dead_child_falls_back_and_stays_off():
++    w = tw.ProcessEpochWorker(log=lambda m: None, job_timeout_s=10.0)
++    try:
++        t0 = time.monotonic()
++        while not w._check_ready():
++            assert time.monotonic() - t0 < 30
++            time.sleep(0.05)
++        os.kill(w.child_pid, signal.SIGKILL)
++        time.sleep(0.2)
++        (a, b, c), = make_scene(1)
++        shm_before = set(os.listdir("/dev/shm"))
++        assert w.compute(wrist=a, side=b, third=c, config=make_cfg(), policy="merged_corroborated", dwell=DWELL) is None
++        assert w.state == "failed" and w.mode == "in_process"
++        assert w.compute(wrist=a, side=b, third=c, config=make_cfg()) is None
++        assert w._slots == {}
++        assert not {p for p in set(os.listdir("/dev/shm")) - shm_before if p.startswith("wp3_tick_")}
++    finally:
++        w.stop()
++
++
++def test_timeout_falls_back():
++    w = tw.ProcessEpochWorker(log=lambda m: None, job_timeout_s=0.0005)
++    try:
++        t0 = time.monotonic()
++        while not w._check_ready():
++            assert time.monotonic() - t0 < 30
++            time.sleep(0.05)
++        (a, b, c), = make_scene(1)
++        t1 = time.perf_counter()
++        assert w.compute(wrist=a, side=b, third=c, config=make_cfg(), policy="merged_corroborated", dwell=DWELL) is None
++        assert time.perf_counter() - t1 < 1.0
++        assert w.state == "failed" and "exceeded" in (w.failed or "")
++    finally:
++        w.stop()
++
++
++def test_env_switch_default_off(monkeypatch):
++    monkeypatch.delenv("WP3_TICK_WORKERS", raising=False)
++    assert tw.tick_workers_from_env() == 0
++    monkeypatch.setenv("WP3_TICK_WORKERS", "1")
++    assert tw.tick_workers_from_env() == 1
++    monkeypatch.setenv("WP3_TICK_WORKERS", "junk")
++    assert tw.tick_workers_from_env() == 0
+diff --git a/versions/v3/wp3_live/shm_ingest_client.py b/versions/v3/wp3_live/shm_ingest_client.py
+index 8011aa1..ec8ce50 100755
+--- a/versions/v3/wp3_live/shm_ingest_client.py
++++ b/versions/v3/wp3_live/shm_ingest_client.py
+@@ -292,8 +292,20 @@ class ShmIngestClient:
+         self.torn_drops += 1
+         return None
+ 
+-    def read_latest_pair_meta(self, role: str, max_skew_ms: float = 40.0) -> dict[str, Any] | None:
+-        """Find best timestamp-paired (rgb_slot, depth_slot) WITHOUT copying pixels yet."""
++    def read_latest_pair_meta(
++        self,
++        role: str,
++        max_skew_ms: float = 40.0,
++        target_stamp_ns: int | None = None,
++        max_back_ns: int | None = None,
++    ) -> dict[str, Any] | None:
++        """Find best timestamp-paired (rgb_slot, depth_slot) WITHOUT copying pixels yet.
++
++        Default: the newest RGB frame that has a depth partner within ``max_skew_ms``.
++        With ``target_stamp_ns`` (cross-view pairing): among complete pairs no older than
++        ``newest_pair - max_back_ns``, pick the one whose RGB stamp is nearest the target.
++        Freshness is still judged on the selected frame by the caller's watchdog.
++        """
+         if self._mm is None:
+             return None
+         cam_idx = _ROLE_TO_IDX.get(role)
+@@ -305,7 +317,7 @@ class ShmIngestClient:
+             return None
+         # Newest RGB first; find closest depth within max_skew_ms
+         rgbs.sort(key=lambda x: x[2], reverse=True)
+-        best = None
++        pairs: list[dict[str, Any]] = []
+         for r_i, r_seq, r_st, r_rx in rgbs:
+             best_d = None
+             best_dt = 1e18
+@@ -315,7 +327,7 @@ class ShmIngestClient:
+                     best_dt = dt_ms
+                     best_d = (d_i, d_seq, d_st, d_rx)
+             if best_d is not None and best_dt <= max_skew_ms:
+-                best = {
++                pairs.append({
+                     "cam_idx": cam_idx,
+                     "role": role,
+                     "rgb_slot": r_i,
+@@ -327,9 +339,14 @@ class ShmIngestClient:
+                     "h_dep": best_d[2],
+                     "rx_dep_ns": best_d[3],
+                     "pair_skew_ms": best_dt,
+-                }
+-                break
+-        return best
++                })
++                if target_stamp_ns is None:
++                    break
++        if not pairs:
++            return None
++        if target_stamp_ns is None:
++            return pairs[0]
++        return select_nearest_stamp(pairs, int(target_stamp_ns), max_back_ns, key=lambda p: int(p["h_rgb"]))
+ 
+     def copy_pair_arrays(self, pair_meta: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+         """Copy out the RGB and Depth arrays for a previously selected pair_meta."""
+@@ -390,3 +407,18 @@ class ShmIngestClient:
+             out.append({"stamp_ns": int(stamp_ns), "rx_ns": int(rx_ns), "wx": float(wx), "wy": float(wy), "wz": float(wz)})
+         out.sort(key=lambda x: x["stamp_ns"])
+         return out
++
++
++def select_nearest_stamp(items, target_ns: int, max_back_ns: int | None, key=lambda x: int(x)):
++    """Cross-view pairing helper: the item whose stamp is nearest ``target_ns``.
++
++    Only items no older than ``newest - max_back_ns`` are considered, so pairing can never pull a
++    stream further back than the cross-view skew budget. Ties go to the newer item.
++    """
++    items = list(items)
++    if not items:
++        return None
++    newest = max(key(it) for it in items)
++    if max_back_ns is not None:
++        items = [it for it in items if key(it) >= newest - int(max_back_ns)]
++    return min(items, key=lambda it: (abs(key(it) - int(target_ns)), -key(it)))
+diff --git a/versions/v3/wp3_live/tick_worker.py b/versions/v3/wp3_live/tick_worker.py
+new file mode 100644
+index 0000000..1c75914
+--- /dev/null
++++ b/versions/v3/wp3_live/tick_worker.py
+@@ -0,0 +1,392 @@
++"""Out-of-process perception compute for the live tick (10 Dec 2026, opt-in via WP3_TICK_WORKERS=1).
++
++Why: live on 10 Dec the WP3 node sat at ~100 % of ONE core (GIL-bound) and the tick capped at ~24 Hz against a
++30 Hz target. ``run_perception_epoch`` (deproject + heightmap + side facade + proposals + verifier, ~26-29 ms)
++ran under the same GIL as the ROS callbacks, the C++ SHM ingest reads, the tracker and the JSON publishing.
++
++Design (same pattern as stitch_process.py / advisory_process.py):
++- one persistent child interpreter started with ``subprocess.Popen`` (no fork of a threaded ROS process);
++- frame pixels go through per-role shared-memory files in /dev/shm (one memcpy in the parent, which numpy does
++  without the GIL), never pickled; only small metadata + config + dwell/robot links are pickled per job;
++- the child OWNS the run_perception_epoch state (EpochTemporalCache), runs exactly the same function on private
++  copies of the pixels, and returns the EpochResult with the three ImageProjectionContext objects replaced by
++  their small projection arrays; the parent re-attaches its own RGB arrays, so the result is the same object
++  graph the serial path produces;
++- while the parent waits for the child it is blocked in ``select`` WITHOUT the GIL, so the sensor callbacks,
++  SHM drains and stitcher/advisory polling run concurrently with the compute (real multi-core parallelism);
++- any failure (child not ready, dead, error, or slower than ``WP3_TICK_WORKER_TIMEOUT_S``) returns ``None``;
++  the caller then runs the serial path on the same frames. A dead/timed-out child is killed and never reused
++  (permanent in-process fallback with a fresh temporal cache), so a hung worker can never delay more than one
++  tick by more than the timeout.
++
++Staleness / skew semantics are unchanged: the caller still selects and checks the frames (freshness, frozen,
++cross-view pairing) BEFORE submitting, and run_perception_epoch re-applies the cross-view skew checks on exactly
++those frames inside the child.
++"""
++from __future__ import annotations
++
++import mmap
++import os
++import pickle
++import subprocess
++import sys
++import threading
++import time
++import uuid
++from multiprocessing.connection import Connection
++from typing import Any
++
++import numpy as np
++
++_STARTUP_TIMEOUT_S = float(os.environ.get("WP3_TICK_WORKER_STARTUP_S", "30"))
++_JOB_TIMEOUT_S = float(os.environ.get("WP3_TICK_WORKER_TIMEOUT_S", "0.12"))
++_CTX_FIELDS = ("primary_img_ctx", "side_img_ctx", "third_img_ctx")
++
++
++def tick_workers_from_env() -> int:
++    try:
++        return max(0, int(os.environ.get("WP3_TICK_WORKERS", "0") or 0))
++    except ValueError:
++        return 0
++
++
++def _cam_key(cam: Any) -> tuple:
++    K = np.asarray(cam.K, dtype=np.float64).ravel()
++    D = np.asarray(cam.D, dtype=np.float64).ravel()
++    return (str(cam.camera_id), int(cam.width), int(cam.height), K.tobytes(), D.tobytes(), str(cam.frame_id),
++            float(cam.depth_scale_m))
++
++
++class _ShmSlot:
++    """A /dev/shm file mapped read/write; grown (re-created under a new name) when a frame needs more bytes."""
++
++    def __init__(self, tag: str) -> None:
++        self.tag = tag
++        self.path: str | None = None
++        self.size = 0
++        self.mm: mmap.mmap | None = None
++
++    def ensure(self, nbytes: int) -> None:
++        if self.mm is not None and nbytes <= self.size:
++            return
++        self.close()
++        size = max(1 << 20, int(nbytes))
++        path = f"/dev/shm/wp3_tick_{os.getpid()}_{self.tag}_{uuid.uuid4().hex[:8]}"
++        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
++        try:
++            os.ftruncate(fd, size)
++            self.mm = mmap.mmap(fd, size)
++        finally:
++            os.close(fd)
++        self.path, self.size = path, size
++
++    def close(self) -> None:
++        if self.mm is not None:
++            try:
++                self.mm.close()
++            except Exception:
++                pass
++        self.mm = None
++        if self.path:
++            try:
++                os.unlink(self.path)
++            except OSError:
++                pass
++        self.path, self.size = None, 0
++
++
++def _strip_ctx(ctx: Any, rgb_by_role: dict[str, np.ndarray]) -> Any:
++    """Replace an ImageProjectionContext by its small arrays + the role whose RGB it views (child side)."""
++    if ctx is None:
++        return None
++    role = None
++    for r, rgb in rgb_by_role.items():
++        if ctx.rgb_img is rgb or (ctx.rgb_img.shape == rgb.shape and np.shares_memory(ctx.rgb_img, rgb)):
++            role = r
++            break
++    small = {k: getattr(ctx, k) for k in ("K", "D", "T_table_cam", "T_cam_table", "rvec_ct", "tvec_ct")}
++    return ("__wp3_ctx__", role, small, None if role is not None else np.ascontiguousarray(ctx.rgb_img))
++
++
++def _restore_ctx(token: Any, rgb_by_role: dict[str, np.ndarray]) -> Any:
++    if not (isinstance(token, tuple) and len(token) == 4 and token[0] == "__wp3_ctx__"):
++        return token
++    from .proposals import ImageProjectionContext
++    _, role, small, rgb = token
++    if rgb is None:
++        rgb = rgb_by_role[role]
++    rgb_u8 = np.ascontiguousarray(rgb, dtype=np.uint8)
++    return ImageProjectionContext(bgr_img=rgb_u8[:, :, ::-1], rgb_img=rgb_u8, **small)
++
++
++# ----------------------------------------------------------------------------------------------- child process
++def _child_main(rx_fd: int, tx_fd: int) -> int:
++    rx = Connection(rx_fd, writable=False)
++    tx = Connection(tx_fd, readable=False)
++    maps: dict[str, tuple[mmap.mmap, int]] = {}
++    try:
++        from .policies import ViewInput, run_perception_epoch
++        from .temporal_cache import EpochTemporalCache
++        cams: dict[tuple, Any] = {}
++        cache = EpochTemporalCache()
++        tx.send(("ready", os.getpid()))
++        while True:
++            try:
++                msg = rx.recv()
++            except (EOFError, OSError):
++                return 0
++            kind = msg[0]
++            if kind == "stop":
++                return 0
++            if kind == "cam":
++                cams[msg[1]] = msg[2]
++                continue
++            if kind == "reset_cache":
++                cache = EpochTemporalCache()
++                continue
++            if kind != "job":
++                continue
++            _, seq, metas, kw = msg
++            try:
++                views: dict[str, Any] = {}
++                rgb_by_role: dict[str, np.ndarray] = {}
++                for arg, meta in metas.items():
++                    if meta is None:
++                        views[arg] = None
++                        continue
++                    path = meta["shm"]
++                    if path not in maps:
++                        for old in [p for p in maps if p.startswith(meta["shm_prefix"])]:
++                            maps.pop(old)[0].close()
++                        fd = os.open(path, os.O_RDWR)
++                        try:
++                            maps[path] = (mmap.mmap(fd, meta["shm_size"]), meta["shm_size"])
++                        finally:
++                            os.close(fd)
++                    mm = maps[path][0]
++                    # private copies: the temporal cache / results may keep references beyond this job
++                    depth = np.array(np.ndarray(meta["d_shape"], np.dtype(meta["d_dtype"]), mm, 0))
++                    rgb = np.array(np.ndarray(meta["c_shape"], np.dtype(meta["c_dtype"]), mm, meta["c_off"]))
++                    vi = ViewInput(
++                        meta["role"], cams[meta["cam_key"]], rgb, depth, meta["T"], meta["stamp_ns"], meta["rx_ns"],
++                        is_fresh=meta["is_fresh"], is_frozen=meta["is_frozen"], pose_frame_mode=meta["pfm"],
++                    )
++                    views[arg] = vi
++                    rgb_by_role[arg] = rgb
++                t0 = time.perf_counter()
++                ep = run_perception_epoch(**views, **kw, temporal_cache=cache)
++                compute_ms = (time.perf_counter() - t0) * 1000.0
++                for f in _CTX_FIELDS:
++                    setattr(ep, f, _strip_ctx(getattr(ep, f), rgb_by_role))
++                fs = getattr(ep, "free_space", None)
++                if fs is not None and getattr(fs, "_lazy_views_fn", None) is not None:
++                    # materialise exactly as evaluate_footprint would (closures don't pickle)
++                    if not fs._lazy_loaded:
++                        fs._lazy_loaded = True
++                        extra = fs._lazy_views_fn() or []
++                        fs.views.extend(v for v in extra if v is not None and v.is_fresh)
++                    fs._lazy_views_fn = None
++                payload = pickle.dumps(ep, protocol=pickle.HIGHEST_PROTOCOL)
++            except Exception as e:  # noqa: BLE001  (report, keep serving)
++                tx.send(("error", seq, repr(e)))
++                continue
++            tx.send(("done", seq, compute_ms))
++            tx.send_bytes(payload)
++    finally:
++        for mm, _ in maps.values():
++            try:
++                mm.close()
++            except Exception:
++                pass
++        for conn in (rx, tx):
++            try:
++                conn.close()
++            except Exception:
++                pass
++
++
++# ----------------------------------------------------------------------------------------------- parent side
++class ProcessEpochWorker:
++    """Runs run_perception_epoch in one persistent child process; ``compute`` returns None => run serially."""
++
++    def __init__(self, *, log=print, startup_timeout_s: float | None = None, job_timeout_s: float | None = None) -> None:
++        self.log = log
++        self.startup_timeout_s = _STARTUP_TIMEOUT_S if startup_timeout_s is None else float(startup_timeout_s)
++        self.job_timeout_s = _JOB_TIMEOUT_S if job_timeout_s is None else float(job_timeout_s)
++        self.state = "starting"          # starting | ready | failed | stopped
++        self.failed: str | None = None
++        self.jobs = 0
++        self.fallbacks = 0
++        self.last_compute_ms = 0.0
++        self.last_ipc_ms = 0.0
++        self.child_pid: int | None = None
++        self._lock = threading.Lock()
++        self._seq = 0
++        self._sent_cams: set = set()
++        self._slots: dict[str, _ShmSlot] = {}
++        self._t_start = time.monotonic()
++        p2c_r, p2c_w = os.pipe()
++        c2p_r, c2p_w = os.pipe()
++        env = dict(os.environ)
++        paths = [p for p in sys.path if p and os.path.isdir(p)]
++        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths + env.get("PYTHONPATH", "").split(os.pathsep)))
++        try:
++            self._proc = subprocess.Popen(
++                [sys.executable, "-c", "import sys; from wp3_live.tick_worker import _child_main; "
++                                       f"sys.exit(_child_main({p2c_r}, {c2p_w}))"],
++                pass_fds=(p2c_r, c2p_w), env=env, close_fds=True)
++        except Exception:
++            for fd in (p2c_r, p2c_w, c2p_r, c2p_w):
++                try:
++                    os.close(fd)
++                except OSError:
++                    pass
++            raise
++        os.close(p2c_r)
++        os.close(c2p_w)
++        self._tx = Connection(p2c_w, readable=False)
++        self._rx = Connection(c2p_r, writable=False)
++
++    # -- lifecycle
++    @property
++    def mode(self) -> str:
++        return "process" if self.state == "ready" else ("starting" if self.state == "starting" else "in_process")
++
++    def _check_ready(self) -> bool:
++        if self.state == "ready":
++            return True
++        if self.state != "starting":
++            return False
++        try:
++            if self._rx.poll(0):
++                msg = self._rx.recv()
++                if msg and msg[0] == "ready":
++                    self.child_pid = int(msg[1])
++                    self.state = "ready"
++                    self.log(f"[tick_worker] child ready (pid {self.child_pid}) after "
++                             f"{time.monotonic() - self._t_start:.1f} s")
++                    return True
++            if self._proc.poll() is not None:
++                self._fail(f"child exited during startup (rc={self._proc.returncode})")
++            elif time.monotonic() - self._t_start > self.startup_timeout_s:
++                self._fail(f"child not ready within {self.startup_timeout_s:.0f} s")
++        except Exception as e:  # noqa: BLE001
++            self._fail(f"startup error: {e!r}")
++        return False
++
++    def _fail(self, why: str) -> None:
++        if self.state in ("failed", "stopped"):
++            return
++        self.state = "failed"
++        self.failed = why
++        self.log(f"[tick_worker] DISABLED, running the perception compute in-process from now on: {why}")
++        self._kill()
++
++    def _kill(self) -> None:
++        try:
++            if self._proc.poll() is None:
++                self._proc.kill()
++                self._proc.wait(timeout=2.0)
++        except Exception:
++            pass
++        for conn in (self._tx, self._rx):
++            try:
++                conn.close()
++            except Exception:
++                pass
++        for slot in self._slots.values():
++            slot.close()
++        self._slots.clear()
++
++    def stop(self) -> None:
++        with self._lock:
++            if self.state == "stopped":
++                return
++            try:
++                if self.state in ("ready", "starting") and self._proc.poll() is None:
++                    self._tx.send(("stop",))
++                    self._proc.wait(timeout=2.0)
++            except Exception:
++                pass
++            self.state = "stopped"
++            self._kill()
++
++    def reset_cache(self) -> None:
++        with self._lock:
++            if self.state == "ready":
++                try:
++                    self._tx.send(("reset_cache",))
++                except Exception as e:  # noqa: BLE001
++                    self._fail(f"send failed: {e!r}")
++
++    # -- compute
++    def _put_view(self, arg: str, vi: Any) -> dict | None:
++        if vi is None:
++            return None
++        depth = np.ascontiguousarray(vi.depth_raw)
++        rgb = np.ascontiguousarray(vi.rgb_img)
++        c_off = (depth.nbytes + 63) & ~63
++        slot = self._slots.get(arg)
++        if slot is None:
++            slot = self._slots[arg] = _ShmSlot(arg)
++        slot.ensure(c_off + rgb.nbytes)
++        np.copyto(np.ndarray(depth.shape, depth.dtype, slot.mm, 0), depth)
++        np.copyto(np.ndarray(rgb.shape, rgb.dtype, slot.mm, c_off), rgb)
++        key = _cam_key(vi.cam)
++        if key not in self._sent_cams:
++            self._tx.send(("cam", key, vi.cam))
++            self._sent_cams.add(key)
++        T = vi.T_table_cam
++        return {
++            "role": vi.role, "cam_key": key, "T": None if T is None else np.array(T, copy=True),
++            "stamp_ns": int(vi.stamp_ns), "rx_ns": int(vi.rx_ns), "is_fresh": bool(vi.is_fresh),
++            "is_frozen": bool(vi.is_frozen), "pfm": vi.pose_frame_mode,
++            "shm": slot.path, "shm_size": slot.size, "shm_prefix": f"/dev/shm/wp3_tick_{os.getpid()}_{arg}_",
++            "d_shape": depth.shape, "d_dtype": depth.dtype.str, "c_shape": rgb.shape, "c_dtype": rgb.dtype.str,
++            "c_off": c_off,
++        }
++
++    def compute(self, *, wrist, side, third=None, **kw) -> Any:
++        """Same keyword arguments as run_perception_epoch (minus temporal_cache, owned by the child)."""
++        with self._lock:
++            if not self._check_ready():
++                return None
++            t0 = time.perf_counter()
++            self._seq += 1
++            seq = self._seq
++            views = {"wrist": wrist, "side": side, "third": third}
++            try:
++                metas = {arg: self._put_view(arg, vi) for arg, vi in views.items()}
++                self._tx.send(("job", seq, metas, kw))
++                deadline = time.monotonic() + self.job_timeout_s
++                while True:
++                    remaining = deadline - time.monotonic()
++                    if remaining <= 0 or not self._rx.poll(remaining):   # select(): GIL released while waiting
++                        self.fallbacks += 1
++                        self._fail(f"job {seq} exceeded {self.job_timeout_s * 1000:.0f} ms")
++                        return None
++                    msg = self._rx.recv()
++                    if msg[0] == "error":
++                        self.fallbacks += 1
++                        self._fail(f"child error on job {msg[1]}: {msg[2]}")
++                        return None
++                    if msg[0] == "done" and msg[1] == seq:
++                        compute_ms = float(msg[2])
++                        blob = self._rx.recv_bytes()
++                        break
++            except Exception as e:  # noqa: BLE001  (EOF / broken pipe => child died)
++                self.fallbacks += 1
++                self._fail(f"IPC failure: {e!r}")
++                return None
++            ep = pickle.loads(blob)
++            rgb_by_role = {arg: vi.rgb_img for arg, vi in views.items() if vi is not None}
++            for f in _CTX_FIELDS:
++                setattr(ep, f, _restore_ctx(getattr(ep, f), rgb_by_role))
++            self.jobs += 1
++            self.last_compute_ms = round(compute_ms, 3)
++            self.last_ipc_ms = round((time.perf_counter() - t0) * 1000.0 - compute_ms, 3)
++            return ep
++
++    def telemetry(self) -> dict[str, Any]:
++        return {"mode": self.mode, "jobs": self.jobs, "fallbacks": self.fallbacks, "failed": self.failed,
++                "child_compute_ms": self.last_compute_ms, "ipc_overhead_ms": self.last_ipc_ms}

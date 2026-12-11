@@ -1,0 +1,23 @@
+# written 2026-12-04T13:05:05 by calib_store.py
+parent: world
+child: jenga_table
+method: touch_off
+translation:
+- 0.29295
+- -0.007575
+- 0.0173
+rotation_xyzw:
+- -0.0
+- -0.0
+- -0.99983854
+- 0.01796932
+yaw_deg: -177.9408
+quality:
+  points: 4
+  fit_rms_mm: 1.916
+  fit_max_mm: 3.13
+  fit: planar
+validated: true
+created_wall: 1796389505.3210585
+calibration_epoch: 1
+activated_wall: 1796389505.485447
