@@ -673,7 +673,9 @@ export class TwinScene {
 
   async loadRobot(url) {
     this.onStatus('loading robot model…');
-    const text = await (await fetch(url, { cache: 'no-store' })).text();
+    const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error(`Robot model request returned ${response.status}`);
+    const text = await response.text();
     if (!text.trim().startsWith('<')) throw new Error(text);
     const manager = new THREE.LoadingManager();
     const loader = new URDFLoader(manager);

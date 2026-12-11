@@ -277,6 +277,8 @@ def rc_state(session_text: str | None) -> dict[str, Any]:
     except ValueError:
         session = None
     return {'mode': mode.upper(), 'run_id': manifest.get('run_id'), 'manifest': bool(manifest),
+            'simulation_only': mode == 'sim' and manifest.get('live') is False,
+            'fake_cameras': manifest.get('fake_cameras') is True,
             'calib_session': session,
             'calib_session_note': None if session else 'calibration session unavailable (calib_launcher not running)'}
 
@@ -889,6 +891,16 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(NODE.cameras.listing())
         if path.startswith('/stream/') and path.endswith('.mjpg'):
             return self.stream(path[len('/stream/'):-len('.mjpg')], q)
+        if path.startswith('/thumbnail/') and path.endswith('.jpg'):
+            cid = path[len('/thumbnail/'):-len('.jpg')]
+            if cid not in NODE.cameras.cams:
+                return self.send_bytes(b'no such camera', 'text/plain', 404)
+            frame = NODE.cameras.thumbnail(cid)
+            if frame is None:
+                self.send_response(204)
+                self.end_headers()
+                return
+            return self.send_bytes(frame, 'image/jpeg')
         if path.startswith('/overlay/') and path.endswith('.json'):
             with NODE.lock:
                 scene = dict(NODE.scene)

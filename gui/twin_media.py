@@ -142,6 +142,9 @@ class CameraHub:
                 continue
             if not (low.endswith('image_raw') or low.endswith('image_color') or low.endswith('image_rect_color')):
                 continue
+            # ROS graph enumeration includes topics with subscribers but no publisher.
+            if not self.node.count_publishers(name):
+                continue
             with self.lock:
                 if any(c.topic == name for c in self.cams.values()):
                     continue
@@ -157,19 +160,19 @@ class CameraHub:
             self.node.get_logger().info(f'camera found: {cid}  ({name})')
 
     def ensure(self, cam):
-        cam.last_view = time.monotonic()
-        if cam.sub is None:
-            cam.sub = self.node.create_subscription(Image, cam.topic, lambda m, c=cam: self.on_image(c, m),
-                                                    qos_profile_sensor_data)
+        with cam.cond:
+            cam.last_view = time.monotonic()
+            if cam.sub is None:
+                cam.sub = self.node.create_subscription(Image, cam.topic, lambda m, c=cam: self.on_image(c, m),
+                                                        qos_profile_sensor_data)
 
     def idle_unsubscribe(self):
         """Raw camera images are big: only listen while somebody is watching (or recording)."""
         for cam in list(self.cams.values()):
             with cam.cond:
-                busy = cam.active_clients > 0
-            if not busy and cam.sub is not None and time.monotonic() - cam.last_view > 6.0:
-                self.node.destroy_subscription(cam.sub)
-                cam.sub = None
+                if not cam.active_clients and cam.sub is not None and time.monotonic() - cam.last_view > 6.0:
+                    self.node.destroy_subscription(cam.sub)
+                    cam.sub = None
 
     def on_image(self, cam, msg):
         with cam.cond:
@@ -206,6 +209,7 @@ class CameraHub:
             out.append({'id': cam.id, 'topic': cam.topic, 'fps': cam.fps(),
                         'width': cam.msg.width if cam.msg else None, 'height': cam.msg.height if cam.msg else None,
                         'calibrated': cam.info is not None,
+                        'simulated': any(part.startswith('fake_') for part in cam.topic.split('/')),
                         'clients': clients,
                         'live': cam.msg is not None and time.monotonic() - cam.stamp < 2.0})
         return {'cameras': out, 'encoder': 'opencv' if cv2 is not None else ('pillow' if PILImage else None)}
@@ -242,6 +246,14 @@ class CameraHub:
                     cam._enc_cache[width] = (seq, data, time.monotonic())
                 cam.cond.notify_all()
         return seq, data
+
+    def thumbnail(self, cid):
+        cam = self.cams[cid]
+        self.ensure(cam)
+        with cam.cond:
+            if cam.msg is None or time.monotonic() - cam.stamp >= 2.0:
+                return None
+        return self._get_or_encode_frame(cam, width=220, min_encode_period=0.5)[1]
 
     def frames(self, cid, fps, width, preacquired=False):
         """Generator of shared JPEG frames for one camera (<= 15 Hz, <= MAX_CLIENTS_PER_CAM readers)."""

@@ -8,10 +8,14 @@ const $ = (id) => document.getElementById(id);
 const HOST = location.hostname || 'localhost';
 const RATE_MS = 50;
 const STALE_MS = 600;
+const SCENE_POLL_MS = 1000;
+const SCENE_STALE_MS = 3 * SCENE_POLL_MS;
 
 let view = null, motion = null, fx = null, cams = null;
 let replaying = false;
 let entered = false;
+let runContext = {};
+let rcStateLoading = false;
 
 import('./etee3d.js?v=16').then(({ EteeMotion }) => {
   const MODES = {
@@ -35,12 +39,15 @@ import('./scene3d.js?v=16').then(async ({ TwinScene }) => {
     fx.showcase(!entered);
     initVR();
   } catch (e) { console.error('extras:', e); }
-  try {
-    await view.loadRobot('/robot.urdf');
-  } catch {
-    $('view-msg').textContent = 'Robot model not available yet: start the simulation or start_real.sh, then reload.';
-    setTimeout(() => location.reload(), 5000);
+  async function loadRobot() {
+    try {
+      await view.loadRobot('/robot.urdf');
+    } catch {
+      $('view-msg').textContent = 'Waiting for the robot model…';
+      setTimeout(loadRobot, 3000);
+    }
   }
+  await loadRobot();
 }).catch((e) => {
   $('view-msg').textContent = '3D view failed to load.';
   console.error(e);
@@ -210,9 +217,7 @@ function subscribeAll() {
   makeTopic('/twin/table_calibration', 'std_msgs/msg/String').subscribe((m) => {
     const t = JSON.parse(m.data);
     tableEpoch = t.calibration_epoch;
-    const p = $('pill-calib');
-    p.querySelector('span').textContent = tableEpoch > 0 ? `Table ep ${tableEpoch}` : 'Table MANUAL';
-    setPill('pill-calib', tableEpoch > 0 ? 'ok' : 'warn');
+    renderTableStatus();
   });
   makeTopic('/twin/gui_scene', 'std_msgs/msg/String').subscribe((m) => {
     const s = JSON.parse(m.data);
@@ -277,23 +282,35 @@ function subscribeAll() {
 connectROS();
 
 // ------------------------------------------------------------------ scene & frustum HTTP fallback
+let scenePollPending = false;
 async function pollScene() {
+  if (scenePollPending) return;
+  scenePollPending = true;
   const now = Date.now();
-  if (now - last.sceneWs > 1500) {
-    try {
-      const s = await (await fetch('/scene.json', { cache: 'no-store' })).json();
-      if (s.ok) { last.scene = Date.now(); if (view && !replaying) view.setObjects(s.objects); }
-    } catch { /* server restarting */ }
-  }
-  if (now - last.frustumsWs > 1500) {
-    try {
-      const f = await (await fetch('/calib_frustums.json', { cache: 'no-store' })).json();
-      if (f.ok && view) view.setFrustums(f.frames);
-    } catch { /* ignore */ }
+  try {
+    if (now - last.sceneWs > 1500) {
+      try {
+        const response = await fetch('/scene.json', { cache: 'no-store', signal: AbortSignal.timeout(2000) });
+        const s = response.ok ? await response.json() : null;
+        if (s?.ok) {
+          last.scene = Date.now();
+          if (view && !replaying) view.setObjects(s.objects);
+        }
+      } catch { /* wait for the next poll */ }
+    }
+    if (now - last.frustumsWs > 1500) {
+      try {
+        const response = await fetch('/calib_frustums.json', { cache: 'no-store', signal: AbortSignal.timeout(2000) });
+        const f = response.ok ? await response.json() : null;
+        if (f?.ok && view) view.setFrustums(f.frames);
+      } catch { /* wait for the next poll */ }
+    }
+  } finally {
+    scenePollPending = false;
   }
 }
 pollScene();
-setInterval(pollScene, 2000);
+setInterval(pollScene, SCENE_POLL_MS);
 
 // ------------------------------------------------------------------ Layers drawer & pooled pills
 document.querySelectorAll('[data-layer]').forEach((cb) => {
@@ -514,31 +531,50 @@ function fitLine(kind, f) {
   return `${kind}: ${f.name || f.file || ''} ${when ? '(' + when + ')' : ''} → ${ACK_TEXT[f.ack] || 'receiver acknowledgement unavailable'}` +
     (f.consumer_epoch ? ` [receiver epoch ${f.consumer_epoch}]` : '');
 }
+function renderTableStatus() {
+  const label = $('pill-calib').querySelector('span');
+  if (runContext.simulation_only) {
+    label.textContent = 'Table SIM';
+    setPill('pill-calib', 'ok');
+  } else if (tableEpoch != null) {
+    label.textContent = tableEpoch > 0 ? `Table ep ${tableEpoch}` : 'Table MANUAL';
+    setPill('pill-calib', tableEpoch > 0 ? 'ok' : 'warn');
+  }
+}
+
 function renderSession(s) {
   calibSession = s;
   const el = $('rc-session');
-  if (!el) return;
+  if (!el || runContext.simulation_only === undefined) return;
   if (!s) { el.innerHTML = '<b>Calibration session unavailable</b> (calib_launcher not running)'; return; }
   const na = s.next_action;
   const fits = s.fits || {};
-  const manual = fits.table && fits.table.manual;
+  const simulation = runContext.simulation_only;
+  const idle = s.state === 'idle';
+  const manual = !simulation && fits.table && fits.table.manual;
+  const title = simulation ? 'Simulation calibration' : 'Calibration';
+  const actionLabel = simulation && na?.cmd === 'start' ? 'Rehearse calibration' : na?.label;
+  const fitDetails = simulation
+    ? `<div class="rc-row">Table: simulated fixture</div><div class="rc-row">Cameras: ${runContext.fake_cameras ? 'simulated feeds' : 'disabled'}</div>`
+    : `<div class="rc-row">${fitLine('Camera fit', fits.camera)}</div><div class="rc-row">${fitLine('Table fit', fits.table)}</div>`;
   el.className = 'rc-session st-' + s.state;
   el.innerHTML =
-    `<div class="rc-row"><b>Calibration: ${s.state.replace('_', ' ').toUpperCase()}</b>` +
+    `<div class="rc-row"><b>${title}: ${s.state.replace('_', ' ').toUpperCase()}</b>` +
     (s.run_id ? ` · run ${s.run_id} · step ${s.step} of ${s.n_steps} (${s.step_name})` : '') + '</div>' +
-    `<div class="rc-row">Waiting for: <b>${s.waiting_for || '-'}</b></div>` +
+    (simulation && idle ? '' : `<div class="rc-row">Waiting for: <b>${s.waiting_for || '-'}</b></div>`) +
     (s.notice ? `<div class="rc-row rc-notice">${s.notice}</div>` : '') +
-    `<div class="rc-row">${fitLine('Camera fit', fits.camera)}</div>` +
-    `<div class="rc-row">${fitLine('Table fit', fits.table)}</div>` +
+    fitDetails +
     (manual ? '<div class="rc-row rc-manual">MANUAL TABLE active (≈1.3 cm / 2.4° off the measured table): do not trust positions for grasp or scoring</div>' : '') +
     `<div class="rc-row rc-actions">` +
-    (na ? `<button id="rc-next">${na.label}</button>` : '<span class="rc-wait">no operator action: equipment/processing</span>') +
+    (na ? `<button id="rc-next">${actionLabel}</button>` : '<span class="rc-wait">no operator action: equipment/processing</span>') +
     (s.run_id && ['waiting_operator', 'waiting_equipment', 'processing', 'failed'].includes(s.state) ? ' <button id="rc-cancel" class="ghost">Cancel</button>' : '') +
     `<span class="rc-ts"> updated ${s.updated ? new Date(s.updated * 1000).toLocaleTimeString() : '-'}</span></div>`;
   const nb = $('rc-next');
   if (nb) nb.onclick = () => {
     if (na.cmd === 'start') {
-      const t = prompt('Type YES for cameras + table, or TABLE for the table only (the ARM MOVES TO HOME in step 1):');
+      const t = prompt(simulation
+        ? 'Rehearse with the simulated arm. Type YES for cameras and table, or TABLE for table only.'
+        : 'Type YES for cameras + table, or TABLE for the table only (the ARM MOVES TO HOME in step 1):');
       if (t === null) return;
       sendSession('start', { yes_token: t.trim().toUpperCase() });
     } else sendSession(na.cmd);
@@ -547,12 +583,32 @@ function renderSession(s) {
   if (cb) cb.onclick = () => { if (confirm('Cancel calibration? Previous fits stay active.')) sendSession('cancel'); };
 }
 async function loadRcState() {
+  if (rcStateLoading) return;
+  rcStateLoading = true;
   try {
-    const r = await (await fetch('/rc_state.json', { cache: 'no-store' })).json();
+    const response = await fetch('/rc_state.json', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error(`Run status returned ${response.status}`);
+    const r = await response.json();
+    const contextChanged = r.simulation_only !== runContext.simulation_only || r.fake_cameras !== runContext.fake_cameras;
+    runContext = r;
+    if (contextChanged) {
+      renderTableStatus();
+      setRecalibRunning(recalibRunning);
+      $('splash-context').textContent = r.simulation_only
+        ? 'Simulated xArm and table. No physical hardware is used in this mode.'
+        : 'Robot controls, camera views and calibration.';
+    }
     const b = $('mode-banner');
     if (b) { b.textContent = `MODE: ${r.mode}`; b.className = 'mode-banner mode-' + String(r.mode).toLowerCase(); }
     if (!calibSession || (r.calib_session && r.calib_session.updated >= (calibSession.updated || 0))) renderSession(r.calib_session);
-  } catch (e) { const b = $('mode-banner'); if (b) { b.textContent = 'MODE: backend unreachable'; b.className = 'mode-banner mode-unknown'; } }
+    else if (contextChanged) renderSession(calibSession);
+  } catch {
+    const b = $('mode-banner');
+    b.textContent = 'MODE: backend unreachable';
+    b.className = 'mode-banner mode-unknown';
+  } finally {
+    rcStateLoading = false;
+  }
 }
 loadRcState();
 setInterval(loadRcState, 2000);
@@ -594,9 +650,11 @@ let recalibRunning = false;
 function setRecalibRunning(on) {
   recalibRunning = on;
   const b = $('btn-recalib');
-  b.textContent = on ? 'Recalibrating…' : 'Recalibrate';
+  b.textContent = on ? 'Recalibrating…' : (runContext.simulation_only ? 'Rehearse calibration' : 'Recalibrate');
   b.classList.toggle('busy', on);
-  b.title = on ? 'Guided recalibration running: click to cancel it' : 'Guided recalibration: cameras + table (or table only), without restarting the twin';
+  b.title = on ? 'Guided recalibration running: click to cancel it'
+    : (runContext.simulation_only ? 'Rehearse the calibration workflow with the simulated arm'
+      : 'Guided recalibration: cameras + table (or table only), without restarting the twin');
   $('calib-cancel').classList.toggle('hidden', !on);
 }
 function cancelRecalib() {
@@ -607,7 +665,9 @@ function cancelRecalib() {
 $('btn-recalib').addEventListener('click', () => {
   if (!topics.calibCmd) { toast('Not connected to the twin yet', 'warn'); return; }
   if (recalibRunning) { cancelRecalib(); return; }
-  const ans = prompt(
+  const ans = runContext.simulation_only
+    ? prompt('Rehearse with the simulated arm. Type YES for cameras and table, or TABLE for table only.')
+    : prompt(
     'Guided recalibration (the twin keeps running):\n\n'
     + '  1. Cameras: lay the 8x6 checkerboard flat on the table. The ARM MOVES TO HOME, then all three cameras measure the board.\n'
     + '  2. Table: you jog the fingertip onto 4 board corners (touch-off limited to 5 mm/s, 2.5 N stop) and press Capture.\n\n'
@@ -791,7 +851,7 @@ function describe(d) {
 setInterval(() => {
   const now = Date.now();
   setPill('pill-twin', now - last.state < STALE_MS ? 'ok' : 'bad');
-  setPill('pill-scene', now - last.scene < 2000 ? 'ok' : 'bad');
+  setPill('pill-scene', now - last.scene < SCENE_STALE_MS ? 'ok' : 'bad');
   const joyOk = now - last.joy < STALE_MS;
   const input = $('pill-input');
   if (mode === 'keyboard') { input.querySelector('span').textContent = 'Keyboard'; setPill('pill-input', focused ? 'ok' : 'warn'); }
@@ -824,7 +884,7 @@ bootItems.forEach((li, i) => setTimeout(() => li.classList.add('shown'), 350 + i
 const CHECKS = {
   ros: () => rosConnected(),
   twin: () => Date.now() - last.state < STALE_MS,
-  scene: () => Date.now() - last.scene < 2000,
+  scene: () => Date.now() - last.scene < SCENE_STALE_MS,
   model: () => !!(view && view.robot && view.meshesLoaded),
 };
 setInterval(() => {

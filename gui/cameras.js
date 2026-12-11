@@ -17,6 +17,8 @@ export class CameraPanel {
     this.label = root.querySelector('#cam-label');
     this.empty = root.querySelector('#cam-empty');
     this.overlay = null;
+    this.streamUrl = '';
+    this.thumbnailIndex = 0;
     root.querySelector('#cam-boxes').addEventListener('click', () => this.toggleBoxes());
     root.querySelector('#cam-expand').addEventListener('click', () => this.toggleExpand());
     root.querySelector('#cam-close').addEventListener('click', () => { this.userClosed = true; this.setOpen(false); });
@@ -25,12 +27,23 @@ export class CameraPanel {
     window.addEventListener('resize', () => this.draw());
     this.refresh();
     setInterval(() => this.refresh(), 3000);
+    setInterval(() => this.refreshThumbnail(), 650);
     setInterval(() => this.pollOverlay(), 160);
   }
 
   async refresh() {
+    if (this.refreshing) return;
+    this.refreshing = true;
     let data;
-    try { data = await (await fetch('/cameras.json', { cache: 'no-store' })).json(); } catch { return; }
+    try {
+      const response = await fetch('/cameras.json', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!response.ok) return;
+      data = await response.json();
+    } catch {
+      return;
+    } finally {
+      this.refreshing = false;
+    }
     const ids = data.cameras.map((c) => c.id).join(',');
     const changed = ids !== this.cams.map((c) => c.id).join(',');
     this.cams = data.cameras;
@@ -52,15 +65,19 @@ export class CameraPanel {
       const t = this.thumbs.querySelector(`[data-cam="${c.id}"]`);
       if (t) {
         t.classList.toggle('dead', !c.live);
-        t.querySelector('em').textContent = c.live ? `${c.fps} fps` : 'no signal';
+        t.querySelector('em').textContent = c.live ? cameraSignal(c) : 'no signal';
       }
     }
     const cur = this.cams.find((c) => c.id === this.current);
-    if (cur) this.label.textContent = `${pretty(cur.id)} · ${cur.live ? `${cur.fps} fps` : 'no signal'}${cur.calibrated ? '' : ' · not calibrated'}`;
+    if (cur) this.label.textContent = `${pretty(cur.id)} · ${cameraSignal(cur)}${cur.calibrated ? '' : ' · not calibrated'}`;
   }
 
   buildThumbs() {
+    for (const img of this.thumbs.querySelectorAll('img')) {
+      if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+    }
     this.thumbs.innerHTML = '';
+    this.thumbnailIndex = 0;
     for (const c of this.cams) {
       const b = document.createElement('button');
       b.dataset.cam = c.id;
@@ -80,12 +97,36 @@ export class CameraPanel {
   }
 
   setStreams() {
-    // streams only while the window is open: the server stops listening to cameras nobody watches
-    const big = this.root.classList.contains('expanded');
-    this.img.src = this.open && this.current ? `/stream/${this.current}.mjpg?fps=15&w=${big ? 1280 : 800}&t=${Date.now()}` : '';
-    this.thumbs.querySelectorAll('button').forEach((b) => {
-      b.querySelector('img').src = this.open ? `/stream/${b.dataset.cam}.mjpg?fps=2&w=220&t=${Date.now()}` : '';
-    });
+    const width = this.root.classList.contains('expanded') ? 1280 : 800;
+    const url = this.open && this.current && !this.encoderMissing
+      ? `/stream/${encodeURIComponent(this.current)}.mjpg?fps=15&w=${width}` : '';
+    if (url === this.streamUrl) return;
+    this.streamUrl = url;
+    if (url) this.img.src = `${url}&t=${Date.now()}`;
+    else this.img.removeAttribute('src');
+  }
+
+  async refreshThumbnail() {
+    if (!this.open || this.encoderMissing || this.thumbnailBusy || !this.thumbs.children.length) return;
+    if (this.thumbnailIndex >= this.thumbs.children.length) this.thumbnailIndex = 0;
+    const button = this.thumbs.children[this.thumbnailIndex++];
+    const img = button.querySelector('img');
+    // Keep one live stream. A finished JPEG request releases the connection for the robot meshes and status polls.
+    this.thumbnailBusy = true;
+    try {
+      const response = await fetch(`/thumbnail/${encodeURIComponent(button.dataset.cam)}.jpg`, {
+        cache: 'no-store', signal: AbortSignal.timeout(3000),
+      });
+      if (response.status !== 200) return;
+      const blob = await response.blob();
+      if (!this.open || !img.isConnected) return;
+      if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(blob);
+    } catch {
+      // Keep the previous image until another frame arrives.
+    } finally {
+      this.thumbnailBusy = false;
+    }
   }
 
   setOpen(open) {
@@ -170,6 +211,11 @@ export class CameraPanel {
       g.stroke();
     }
   }
+}
+
+function cameraSignal(camera) {
+  const signal = camera.live ? `${camera.fps} fps` : 'no signal';
+  return camera.simulated ? `Simulated · ${signal}` : signal;
 }
 
 function pretty(id) {
