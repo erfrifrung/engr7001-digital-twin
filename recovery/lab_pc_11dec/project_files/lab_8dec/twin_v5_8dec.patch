@@ -1,0 +1,473 @@
+diff -ruN a/gui/app.js b/gui/app.js
+--- a/gui/app.js	2026-12-08 00:46:26.430349052 +0000
++++ b/gui/app.js	2026-12-08 00:46:30.773288073 +0000
+@@ -215,7 +215,7 @@
+   });
+   makeTopic('/twin/gui_scene', 'std_msgs/msg/String').subscribe((m) => {
+     const s = JSON.parse(m.data);
+-    if (s.ok && !replaying) { last.scene = Date.now(); last.sceneWs = last.scene; if (view) view.setObjects(s.objects); }
++    if (s.ok && !replaying) { last.scene = Date.now(); last.sceneWs = last.scene; if (view) view.setObjects(s.objects); showObjectCount(s.objects); }
+   });
+   makeTopic('/twin/gui_frustums', 'std_msgs/msg/String').subscribe((m) => {
+     const f = JSON.parse(m.data);
+@@ -246,9 +246,17 @@
+     const gpu = gt.gpu || {};
+     if (gt.stitcher_backend) {
+       $('gpu-badge').textContent = `${gt.stitcher_backend}${gpu.fallback ? ' (fallback)' : ''} · ${gt.stitcher_ms || 0} ms`;
+-      $('gpu-badge').title = gpu.reason || '';
++      $('gpu-badge').title = [gpu.reason, gt.stitch_worker && `cloud: ${gt.stitch_worker}`].filter(Boolean).join(' · ');
+     }
+   });
++  setInterval(() => {                      // 8 Dec: a frozen WP3 badge looked healthy; say when it goes quiet
++    const b = $('gpu-badge');
++    if (!b || !last.health) return;
++    const age = (Date.now() - last.health) / 1000;
++    b.classList.toggle('stale', age > 3);
++    if (age > 3 && !b.textContent.startsWith('WP3 quiet')) b.dataset.prev = b.textContent;
++    if (age > 3) b.textContent = `WP3 quiet ${age.toFixed(0)} s`;
++  }, 1000);
+   makeTopic('/twin/calibration_status', 'std_msgs/msg/String').subscribe((m) => {
+     const c = JSON.parse(m.data);
+     const fit = c.fit_rms_mm != null ? ` · fit ${c.fit_rms_mm} mm` : '';
+@@ -281,7 +289,7 @@
+   if (now - last.sceneWs > 1500) {
+     try {
+       const s = await (await fetch('/scene.json', { cache: 'no-store' })).json();
+-      if (s.ok) { last.scene = Date.now(); if (view && !replaying) view.setObjects(s.objects); }
++      if (s.ok) { last.scene = Date.now(); if (view && !replaying) { view.setObjects(s.objects); showObjectCount(s.objects); } }
+     } catch { /* server restarting */ }
+   }
+   if (now - last.frustumsWs > 1500) {
+@@ -437,6 +445,13 @@
+ function showKeys() { document.querySelectorAll('.key').forEach((el) => el.classList.toggle('on', held.has(el.dataset.key))); }
+ 
+ let speedTouched = false;
++function showHelp() {                    // 8 Dec: one place that lists the shortcuts the buttons' tooltips mention
++  [
++    'Move: W/S fwd-back, A/D left-right, R/F up-down · C/O gripper · Shift = fine',
++    'Speed: 1-5 · Space = STOP · H = Home · N = next joint',
++    'Views: V 3D, T top, B side, M front, G close, Y grip cam · Shift+L layers',
++  ].forEach((t, i) => setTimeout(() => toast(t), i * 150));
++}
+ function setSpeed(v) {
+   const sl = $('speed');
+   sl.value = Math.max(1, Math.min(Number(sl.max), Math.round(v)));
+@@ -460,6 +475,7 @@
+   if (low === 'p' && !e.repeat && calib) { captureCalib(); return; }
+   if (mode === 'keyboard' && low === 'n' && !e.repeat) { selectJoint(joint % 6 + 1); return; }
+   if (low === 'l' && e.shiftKey && entered) { $('btn-layers').click(); return; }
++  if (e.key === '?' && !e.repeat) { showHelp(); return; }
+   const k = KEYMAP[low];
+   if (!k) return;
+   e.preventDefault();
+@@ -632,6 +648,19 @@
+ }
+ 
+ const SOURCE = { home: 'Going home', 'gate:go_home': 'Going home (gated)', operator: 'Operator (Etee / keys)', '/twin/cmd_vel': 'GUI / velocity interface', none: 'Idle' };
++function showObjectCount(objs) {           // 8 Dec: WP3 blocks vs the twin's own depth objects, at a glance
++  const el = $('m-objects');
++  if (!el) return;
++  const ids = new Set((objs || []).map((o) => String(o.id)).filter((id) => id !== 'safety_floor' && id !== 'board'));
++  let wp3 = 0, depth = 0, other = 0;
++  ids.forEach((id) => { if (id.startsWith('wp3_')) wp3 += 1; else if (id.startsWith('obj_')) depth += 1; else other += 1; });
++  const parts = [];
++  if (wp3) parts.push(`${wp3} WP3`);
++  if (depth) parts.push(`${depth} depth`);
++  if (other) parts.push(`${other} other`);
++  el.textContent = ids.size ? `${ids.size} (${parts.join(', ')})` : 'none';
++  el.title = [...ids].sort().map(niceName).join(', ');
++}
+ function niceName(id) {
+   const s = String(id);
+   if (s.startsWith('obj_')) return `object ${s.slice(4)}`;
+@@ -723,13 +752,23 @@
+ 
+ function setPill(id, cls) { const p = $(id); p.classList.remove('ok', 'warn', 'bad'); p.classList.add(cls); }
+ function toast(text, cls = '') {
++  if ([...$('toasts').children].some((t) => t.textContent === text)) return;   // 8 Dec: no stacked repeats
+   const el = document.createElement('div');
+   el.className = `toast ${cls}`; el.textContent = text;
+   $('toasts').appendChild(el);
+   setTimeout(() => el.remove(), 4000);
+ }
+ function log(html) {
++  const top = $('log').firstChild;
++  if (top && top.dataset.msg === html) {          // 8 Dec: the same event again -> one line with a count
++    const n = Number(top.dataset.n || 1) + 1;
++    top.dataset.n = n;
++    top.querySelector('span').innerHTML = `${html} <b>×${n}</b>`;
++    top.querySelector('time').textContent = new Date().toLocaleTimeString();
++    return;
++  }
+   const li = document.createElement('li');
++  li.dataset.msg = html;
+   li.innerHTML = `<span>${html}</span><time>${new Date().toLocaleTimeString()}</time>`;
+   $('log').prepend(li);
+   while ($('log').children.length > 40) $('log').lastChild.remove();
+diff -ruN a/gui/index.html b/gui/index.html
+--- a/gui/index.html	2026-12-08 00:46:26.431717857 +0000
++++ b/gui/index.html	2026-12-08 00:46:30.773348057 +0000
+@@ -5,7 +5,7 @@
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+ <title>xArm Digital Twin</title>
+ <link rel="stylesheet" href="vendor/fonts/inter.css">
+-<link rel="stylesheet" href="style.css?v=17">
++<link rel="stylesheet" href="style.css?v=18">
+ <script type="importmap">
+ { "imports": {
+     "three": "./vendor/three/build/three.module.js",
+@@ -262,6 +262,7 @@
+       <dt>Speed</dt><dd id="m-speed">–</dd>
+       <dt>Control</dt><dd id="m-source">–</dd>
+       <dt>Holding</dt><dd id="m-held">nothing</dd>
++      <dt>Objects</dt><dd id="m-objects" title="Boxes in the planning scene: WP3 blocks and the twin's depth objects">–</dd>
+       <dt>F/T Wrench</dt><dd id="m-ft">–</dd>
+       <dt>Slot Align</dt><dd id="m-slot">–</dd>
+       <dt>Last limit</dt><dd id="m-refusal">–</dd>
+@@ -333,6 +334,6 @@
+   <div class="toasts" id="toasts"></div>
+ </main>
+ 
+-<script type="module" src="app.js?v=18"></script>
++<script type="module" src="app.js?v=19"></script>
+ </body>
+ </html>
+diff -ruN a/gui/style.css b/gui/style.css
+--- a/gui/style.css	2026-12-08 00:46:26.433063242 +0000
++++ b/gui/style.css	2026-12-08 00:46:30.773382660 +0000
+@@ -377,3 +377,4 @@
+ }
+ .det-pill.ok { border-color: rgba(63, 185, 80, 0.65); }
+ .det-pill small { font-size: 10px; color: var(--quiet); }
++#gpu-badge.stale { opacity: 0.55; }   /* 8 Dec: WP3 health has gone quiet */
+diff -ruN a/ros/depth_objects.py b/ros/depth_objects.py
+--- a/ros/depth_objects.py	2026-12-08 00:46:26.428862559 +0000
++++ b/ros/depth_objects.py	2026-12-08 00:46:30.771561417 +0000
+@@ -45,6 +45,12 @@
+ CONFIRM_HITS = 3            # v9.2 tracker: shown once its score (hits - empty misses) reaches this
+ DROP_MISSES = 6             # v9.4: removed after this many consecutive updates in which the cameras SEE the spot empty
+ SCORE_MAX = 6               # v9.4: score cap (a long-seen object survives a short odd patch)
++# v9.5 (8 Dec) ghost removal: permanence keeps a missing object only while its spot is really hidden.
++UNCLEAR_MAX = 8             # updates (~2 s at 4 Hz) a missing object may stay "unclear" (seen, partly occupied)
++SUPERSEDE_FRAC = 0.30
++REACQ_MIN_M = 0.05          # v9.5: re-acquire a moved object within max(this, REACQ_SIZE_MULT x its size)
++REACQ_SIZE_MULT = 1.5
++REACQ_SIZE_FRAC = 0.35       # a missing object whose footprint is >= this much covered by a detected one is a ghost
+ # v9.4 object permanence: a missing object whose spot the cameras cannot see (the arm in the way, masked as robot)
+ # is kept where it was; only "seen and empty" counts against it.
+ SEEN_FRAC_EMPTY = 0.6       # >= this share of its footprint seen ...
+@@ -63,6 +69,7 @@
+ FIXED_MARGIN = 0.015        # m, around the fixed scene parts
+ DEFAULT_INSET_M = 0.0015    # m per side, corrects depth-bloom oversize
+ HYBRID_PAD_M = 0.060        # m, suppress depth cells around corroborated wp3_* blocks
++WP3_EXPLAINED_FRAC = 0.5    # v9.5: an obj_ track this much inside WP3-explained cells is a duplicate (retired)
+ ARM_LINKS = ['link_base', 'link1', 'link2', 'link3', 'link4', 'link5', 'link6', 'link_eef']
+ 
+ _UV_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+@@ -140,18 +147,27 @@
+ 
+ 
+ def near_segments(P, segments):
+-    """True for points within radius of any segment (a, b, radius)."""
++    """True for points within radius of any segment (a, b, radius).
++    v9.5: each capsule is tested only on the points inside its bounding box (3 compares per point instead of a
++    projection), so the cost follows the arm's size, not the cloud's (26 -> ~3 ms for 150k points, 7 capsules)."""
+     hit = np.zeros(len(P), bool)
+     if len(P) == 0 or not segments:
+         return hit
+     P_f = np.asarray(P, dtype=np.float32)
++    x, y, z = P_f[:, 0], P_f[:, 1], P_f[:, 2]
+     for a, b, r in segments:
+         a_f = np.asarray(a, dtype=np.float32)
+-        ab = np.asarray(b, dtype=np.float32) - a_f
++        b_f = np.asarray(b, dtype=np.float32)
++        lo, hi = np.minimum(a_f, b_f) - np.float32(r), np.maximum(a_f, b_f) + np.float32(r)
++        idx = np.flatnonzero((x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1]) & (z >= lo[2]) & (z <= hi[2]))
++        if len(idx) == 0:
++            continue
++        Q = P_f[idx]
++        ab = b_f - a_f
+         L2 = float(ab @ ab) or 1e-9
+-        t = np.clip(((P_f - a_f) @ ab) / L2, 0.0, 1.0)
+-        d = P_f - (a_f + t[:, None] * ab)
+-        hit |= np.einsum('ij,ij->i', d, d) < float(r * r)
++        t = np.clip(((Q - a_f) @ ab) / L2, 0.0, 1.0)
++        d = Q - (a_f + t[:, None] * ab)
++        hit[idx[np.einsum('ij,ij->i', d, d) < float(r * r)]] = True
+     return hit
+ 
+ 
+@@ -509,6 +525,19 @@
+         union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter
+         return inter / union if union > 0 else 0.0
+ 
++    @staticmethod
++    def _covered(a, b):
++        """Share of a's world-axis footprint box covered by b's (v9.5 ghost test)."""
++        def aabb(o):
++            c, s = abs(math.cos(o['yaw'])), abs(math.sin(o['yaw']))
++            hx, hy = (c * o['lx'] + s * o['ly']) / 2, (s * o['lx'] + c * o['ly']) / 2
++            return o['cx'] - hx, o['cx'] + hx, o['cy'] - hy, o['cy'] + hy
++        ax0, ax1, ay0, ay1 = aabb(a)
++        bx0, bx1, by0, by1 = aabb(b)
++        inter = max(0.0, min(ax1, bx1) - max(ax0, bx0)) * max(0.0, min(ay1, by1) - max(ay0, by0))
++        area = (ax1 - ax0) * (ay1 - ay0)
++        return inter / area if area > 0 else 0.0
++
+     def _match(self, d, used):
+         best, score = None, None
+         for key, o in self.objs.items():
+@@ -524,6 +553,29 @@
+                 best, score = key, sc
+         return best
+ 
++    def _reacquire(self, d, used, evidence):
++        """v9.5: a detection no track matched, next to a confirmed track that was not matched this update, of the
++        same kind and size: the object moved further than the match gate (a slide or a nudge). Only when the old
++        spot is visible (not 'occluded'), so a hidden object is never pulled onto a new neighbour."""
++        if evidence is None:
++            return None
++        best, bd = None, None
++        dsz = max(d['lx'], d['ly'])
++        for key, o in self.objs.items():
++            if key in used or not key.startswith('obj_') or (o['kind'] == 'top') != (d['kind'] == 'top'):
++                continue
++            osz = max(o['lx'], o['ly'])
++            if abs(dsz - osz) > REACQ_SIZE_FRAC * max(dsz, osz) or \
++                    abs((d['top'] - d['bottom']) - (o['top'] - o['bottom'])) > max(0.010, 0.3 * (o['top'] - o['bottom'])):
++                continue
++            dist = math.hypot(o['cx'] - d['cx'], o['cy'] - d['cy'])
++            if dist > max(REACQ_MIN_M, REACQ_SIZE_MULT * min(osz, 0.10)) or (bd is not None and dist >= bd):
++                continue
++            best, bd = key, dist
++        if best is None or evidence(self.objs[best]) == 'occluded':
++            return None
++        return best
++
+     def adopt(self, oid, box, now):
+         """v9.4: an object the gripper just released: track it (confirmed, same id) where the twin put it down."""
+         o = dict(box, seen=CONFIRM_HITS, hits=CONFIRM_HITS, score=CONFIRM_HITS, misses=0, last=now, cells=box.get('cells', 50))
+@@ -542,6 +594,14 @@
+         for d in sorted(dets, key=lambda d: -d['cells']):
+             key = self._match(d, used)
+             if key is None:
++                key = self._reacquire(d, used, evidence)
++                if key is not None:                      # v9.5: same object moved (slide / nudge): jump, keep its id
++                    o = self.objs[key]
++                    for k in ('cx', 'cy', 'lx', 'ly', 'yaw', 'bottom', 'top', 'z0', 'kind', 'cells'):
++                        if k in d:
++                            o[k] = d[k]
++                    o.pop('pub', None)                   # publish the new pose at once
++            if key is None:
+                 key = f'_t{self._tent}'
+                 self._tent += 1
+                 self.objs[key] = dict(d, seen=0, hits=0, misses=0, score=0, last=now)
+@@ -572,14 +632,24 @@
+             o['hits'] += 1
+             o['score'] = min(SCORE_MAX, o.get('score', 0) + 1)
+             o['misses'] = 0
++            o['unclear_n'] = 0
+             o['last'] = now
+             o['occluded'] = False
+             used.add(key)
+         gone = []
++        matched = [self.objs[k] for k in used if k in self.objs and k not in held]
+         for key, o in list(self.objs.items()):
+             confirmed = key.startswith('obj_')
+             if key not in used:
+                 ev = evidence(o) if (evidence is not None and confirmed) else 'empty'   # permanence: confirmed only
++                if ev != 'empty' and confirmed and any(self._covered(o, m) >= SUPERSEDE_FRAC for m in matched):
++                    ev = 'empty'               # v9.5: its spot is taken by an object seen now (a slide / re-split)
++                if ev == 'unclear':
++                    o['unclear_n'] = o.get('unclear_n', 0) + 1
++                    if o['unclear_n'] > UNCLEAR_MAX:
++                        ev = 'empty'           # v9.5: seen but never detected again: not hidden, a ghost
++                else:
++                    o['unclear_n'] = 0
+                 if ev == 'empty':
+                     o['misses'] += 1
+                     o['score'] = o.get('score', 0) - (1 if confirmed else 2)   # a new one must be there 2 in 3
+@@ -986,8 +1056,11 @@
+         h_occ = nanmedian0(np.where(occ_c, rel, np.nan))
+         h = np.where(n_seen > 0, 0.0, np.nan)
+         h = np.where(occupied, h_occ, h).astype(np.float32)
++        wp3_mask = None
+         if wp3_boxes:
+-            h = suppress_wp3_footprints(h, self.region, wp3_boxes, pad_m=HYBRID_PAD_M)
++            h_sup = suppress_wp3_footprints(h, self.region, wp3_boxes, pad_m=HYBRID_PAD_M)
++            wp3_mask = np.isnan(h_sup) & ~np.isnan(h)     # cells WP3 explains (its blocks + pad), seen by a camera
++            h = h_sup
+         # one gap-fill pass only: the unseen shadow behind an object must not bridge it to its neighbour
+         dets = find_objects(h, self.region, min_h=self.min_h, min_cells=self.min_cells, fill_passes=1)
+         x0, _, y0, _ = self.region
+@@ -1007,6 +1080,8 @@
+             n = int(m.sum())
+             if n == 0:
+                 return 'unclear'
++            if wp3_mask is not None and (m & wp3_mask).sum() >= WP3_EXPLAINED_FRAC * n:
++                return 'empty'          # v9.5 hybrid: a wp3_* block stands here now: retire the obj_ duplicate
+             seen = m & (n_seen > 0)
+             sf = seen.sum() / n
+             o['occl_frac'] = 1.0 - sf
+diff -ruN a/ros/test_depth_phantoms.py b/ros/test_depth_phantoms.py
+--- a/ros/test_depth_phantoms.py	2026-12-08 00:46:26.424403698 +0000
++++ b/ros/test_depth_phantoms.py	2026-12-08 00:46:30.771629428 +0000
+@@ -210,12 +210,94 @@
+                 assert 0.030 < o['top'] < 0.048, o             # 38 mm cubes above the board top
+ 
+ 
++def test_slid_cube_stays_one_box_with_its_id():
++    """v9.5: a cube slid 35 mm every 1.5 s (further than the match gate) next to a cube that stays put. Before, every
++    slide left a ghost for ~3 s (4 boxes for 2 cubes). Now the moved cube keeps its id and there are always 2."""
++    saved = (sim.boxes, sim.spheres, sim.rng)
++    try:
++        pl = do.DepthPipeline((0.15, 0.75, -0.30, 0.30), z_floor=0.0, board_mode='off', log=lambda *_: None)
++        t, counts, ids = 0.0, [], set()
++        for s in range(5):
++            cubes = [(0.33 + 0.035 * s, -0.06), (0.45, 0.12)]
++            for k in range(6):
++                sim.rng = np.random.default_rng(100 * s + k)
++                sim.boxes = [(f'c{i}', np.array([x, y, 0.019]), sim.Rz(0.0), np.array([0.045, 0.045, 0.038]))
++                             for i, (x, y) in enumerate(cubes)]
++                sim.spheres = []
++                cl = {}
++                for name in ('tripod', 'third', 'wrist'):
++                    eye, tgt, up = sim.CAMS[name]
++                    dep, R, tt = sim.render(eye, tgt, up)
++                    cl[name] = (do.depth_to_points(dep, sim.K) @ R.T + tt).astype(np.float32)
++                shown, _ = pl.update(cl, t, arm_still=True)
++                t += 0.25
++                counts.append(len(shown))
++                ids |= set(shown)
++        assert max(counts[3:]) == 2, counts
++        assert len(ids) == 2, ids                                  # no new ids: the moved cube kept its id
++        slid = min(shown.values(), key=lambda o: o['cy'])
++        assert abs(slid['cx'] - (0.33 + 0.035 * 4)) < 0.01, slid['cx']
++    finally:
++        sim.boxes, sim.spheres, sim.rng = saved
++
++
++def test_reacquire_never_pulls_a_hidden_object():
++    """v9.5: re-acquire only when the old spot is visible. A hidden object stays put and a new box next to it is
++    a new object; a visible-empty old spot lets the same id jump to the new place."""
++    det = dict(kind='single', cx=0.40, cy=0.0, lx=0.045, ly=0.045, yaw=0.0, bottom=0.0, top=0.038, cells=80)
++    for ev, same in (('occluded', False), ('unclear', True), ('empty', True)):
++        tr = do.Tracker()
++        for i in range(4):
++            shown, _ = tr.update([det], i * 0.25, evidence=lambda o: 'unclear')
++        (oid,) = shown
++        moved = dict(det, cx=0.44)                                 # 40 mm: beyond the 30 mm match gate
++        shown, _ = tr.update([moved], 1.0, evidence=lambda o, ev=ev: ev)
++        assert (abs(tr.objs[oid]['cx'] - 0.44) < 1e-6) == same, (ev, tr.objs[oid]['cx'])
++        if not same:
++            assert abs(shown[oid]['cx'] - 0.40) < 1e-6           # the hidden one stays where it was
++
++
++def test_hybrid_retires_twin_box_under_a_wp3_block():
++    """v9.5 hybrid: the twin finder confirmed a cube, then WP3 reports a block there. Before, the obj_ box was
++    held as 'unclear' for ever (two boxes for one cube). Now it goes within DROP_MISSES updates; the other cube stays."""
++    saved = (sim.boxes, sim.spheres, sim.rng)
++    try:
++        pl = do.DepthPipeline((0.15, 0.75, -0.30, 0.30), z_floor=0.0, board_mode='off', log=lambda *_: None)
++        cubes = [(0.40, -0.06), (0.45, 0.12)]
++        sim.boxes = [(f'c{i}', np.array([x, y, 0.019]), sim.Rz(0.0), np.array([0.045, 0.045, 0.038]))
++                     for i, (x, y) in enumerate(cubes)]
++        sim.spheres = []
++        def clouds(seed):
++            sim.rng = np.random.default_rng(seed)
++            out = {}
++            for name in ('tripod', 'third', 'wrist'):
++                eye, tgt, up = sim.CAMS[name]
++                dep, R, tt = sim.render(eye, tgt, up)
++                out[name] = (do.depth_to_points(dep, sim.K) @ R.T + tt).astype(np.float32)
++            return out
++        t = 0.0
++        for k in range(5):
++            shown, _ = pl.update(clouds(k), t, arm_still=True)
++            t += 0.25
++        assert len(shown) == 2, shown
++        wp3 = [(0.402, -0.058, 0.045, 0.045, 0.0)]
++        for k in range(do.DROP_MISSES + 1):
++            shown, _ = pl.update(clouds(50 + k), t, arm_still=True, wp3_boxes=wp3)
++            t += 0.25
++        assert len(shown) == 1, shown
++        (o,) = shown.values()
++        assert abs(o['cy'] - 0.12) < 0.01, o
++    finally:
++        sim.boxes, sim.spheres, sim.rng = saved
++
++
+ if __name__ == '__main__':
+     ok = True
+     for fn in (test_synthetic_disagreeing_cameras, test_levelling_caps_refuse_a_bad_camera,
+                test_touch_off_surface_missing_falls_back_to_consensus, test_tracker_hysteresis,
+                test_boxes_hold_still_within_noise_and_follow_real_moves, test_object_permanence_when_the_arm_hides_it,
+-               test_real_captures_are_stable):
++               test_real_captures_are_stable, test_slid_cube_stays_one_box_with_its_id,
++               test_reacquire_never_pulls_a_hidden_object, test_hybrid_retires_twin_box_under_a_wp3_block):
+         try:
+             fn()
+             print(f'PASS {fn.__name__}')
+diff -ruN a/twin.sh b/twin.sh
+--- a/twin.sh	2026-12-08 00:46:26.425956783 +0000
++++ b/twin.sh	2026-12-08 00:46:30.769830700 +0000
+@@ -13,6 +13,8 @@
+ #   bash twin.sh --auto-calibrate         = active self-calibration through MotionGate (sim-validated 8-pose set)
+ #   --wp3-blocks / --live-depth / --hybrid  aliases for --perception wp3|depth|hybrid
+ #   --pc-detail normal|high               3-camera point cloud detail (high: full-res, 2/5 mm voxels, 120k points; use with the GPU)
++#   --wp3-profile jenga|wood              WP3 block model: jenga (default, printed_jenga_live.json) or wood (45 mm wooden
++#                                         cubes, wooden_cubes_live.json; all WP3 safety checks stay on). WP3_STITCH_PROCESS=0 = old in-process cloud
+ #   --min-object-mm N                     depth|hybrid: smallest object height above the table/board (default 10)
+ #   --no-temporal-skip                    WP3 recomputes every frame even when nothing moved (default: skip, saves CPU)
+ #   --manual-table  --board-thickness-mm MM  --speed M_S  --rviz  --no-mock
+@@ -40,6 +42,7 @@
+ SEMANTIC_PROMPTS="${WP3_SEMANTIC_PROMPTS:-}"
+ NO_HAND_SLOWDOWN=0
+ PC_DETAIL=normal
++WP3_PROFILE=jenga
+ FIXED_WRIST=0
+ MIN_OBJECT_MM=""
+ TEMPORAL_SKIP=on
+@@ -83,6 +86,7 @@
+     --no-hand-slowdown) NO_HAND_SLOWDOWN=1 ;;
+     --fixed-wrist) FIXED_WRIST=1 ;;
+     --pc-detail) need "$@"; PC_DETAIL="$2"; shift ;;
++    --wp3-profile) need "$@"; WP3_PROFILE="$2"; shift ;;
+     --min-object-mm) need "$@"; MIN_OBJECT_MM="$2"; shift ;;
+     --no-temporal-skip) TEMPORAL_SKIP=off ;;
+     --rviz) RVIZ=1 ;;
+@@ -121,6 +125,7 @@
+ case "$GPU_MODE" in auto|on|off) ;; *) die "--gpu expects auto|on|off" ;; esac
+ case "$PERCEPTION" in wp3|depth|hybrid) ;; *) die "--perception expects wp3|depth|hybrid" ;; esac
+ case "$PC_DETAIL" in normal|high) ;; *) die "--pc-detail expects normal|high" ;; esac
++case "$WP3_PROFILE" in jenga|wood) ;; *) die "--wp3-profile expects jenga|wood" ;; esac
+ if [ -n "$MIN_OBJECT_MM" ]; then
+   python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 3.0 <= v <= 100.0 else 1)" "$MIN_OBJECT_MM" 2>/dev/null \
+     || die "--min-object-mm expects a number of mm between 3 and 100"
+@@ -415,8 +420,16 @@
+   [ -n "$SEMANTIC_WEIGHTS" ] && WP3_ARGS+=(--semantic-weights "$SEMANTIC_WEIGHTS")
+   [ -n "$VISUAL_PROMPTS" ] && WP3_ARGS+=(--visual-prompts "$VISUAL_PROMPTS")
+   [ -n "$SEMANTIC_PROMPTS" ] && WP3_ARGS+=(--semantic-prompts "$SEMANTIC_PROMPTS")
+-  [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ] && \
++  WOOD_CFG="$WP3_DIR/ros2_ws/src/wp3_live_perception/config/wooden_cubes_live.json"
++  if [ "$WP3_PROFILE" = wood ]; then   # 8 Dec: 45 mm cubes skip the Jenga partition search (~100 ms a frame on cubes)
++    if [ -f "$WOOD_CFG" ]; then
++      WP3_ARGS+=(--config "$WOOD_CFG"); say "WP3 profile: wooden cubes ($WOOD_CFG)"
++    else
++      warn "--wp3-profile wood: $WOOD_CFG not found (WP3 patch not applied?): using the Jenga profile"
++    fi
++  elif [ "$BLOCKS" = "wood" ] && [ -f "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json" ]; then
+     WP3_ARGS+=(--config "$WP3_DIR/ros2_ws/src/wp3_live_perception/config/historical_props_19nov_board.json")
++  fi
+   if [ -n "$REPLAY" ]; then
+     spawn bag_replay bag_replay.log ros2 bag play "$REPLAY" --loop --clock 100
+     WP3_ARGS+=(--calibration-check off)
+@@ -432,6 +445,8 @@
+       die "WP3 live node stopped (see $LOGS/wp3_live.log)"
+     fi
+     grep -h -m1 "V4 backend" "$LOGS/wp3_live.log" 2>/dev/null | sed 's/^/backend: /' >> "$RUNLOG" || true
++    grep -h -m1 -E "stitcher runs in its own process|stitch process could not start" "$LOGS/wp3_live.log" 2>/dev/null \
++      | sed 's/^/stitch: /' >> "$RUNLOG" || true
+     grep -q "FALLBACK" "$LOGS/wp3_live.log" 2>/dev/null && warn "WP3 V4 is running on CPU fallback (--gpu auto)"
+   fi
+ fi

@@ -1,0 +1,906 @@
+From c6962bc3f1c3c776da107e67f79b3da676825c0f Mon Sep 17 00:00:00 2001
+From: shadi <80166316+erfrifrung@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:58:20 +0000
+Subject: [PATCH] WP3 lab robustness (11 Dec): ingest takeover guard,
+ per-camera readiness, tick crash guard, flaky test
+
+- wp3_cpp_ingest: an old ingest left running when a new one starts no longer writes frames into the
+  new segment or flips ready=2 on exit (made the live node report shm_producer_offline while the new
+  ingest ran). Warns at start-up if another ingest is alive. ingest_health JSON adds missing, ages,
+  rx counters, dropped_oversize, bad_encoding, pid, generation. SHM layout unchanged.
+- ShmIngestClient.view_status(): per-camera ready/missing/reason from shared memory; old mapping kept
+  on producer restart so other threads never read a closed mmap.
+- tools/check_ingest.py: no-ROS readiness check with --wait/--watch and exit codes.
+- live_node: /wp3_live/health tier_c.cpp_ingest.views; one failing tick no longer kills the node
+  (WP3_TICK_GUARD, default on, re-raises after WP3_TICK_GUARD_MAX=50 in a row; =0 = old behaviour);
+  SHM wake-up thread survives an ingest restart; removed unreachable code in _select_pair.
+- layered_cloud_node: same guard on the render timer (200 in a row still stops it).
+- test_optimisations: temporal-skip test no longer flakes on per-frame wall-clock asserts.
+- tests/test_ingest_health_11dec.py: 8 tests, C++ producer built from the real SHM header.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018ozauSceYds6LFrXP7zxGJ
+---
+ docs/LAYERED_CLOUD_RUNBOOK.md                 |   8 +
+ .../src/wp3_cpp_ingest_node.cpp               |  87 ++++++-
+ .../wp3_live_perception/layered_cloud_node.py |  24 +-
+ .../wp3_live_perception/live_node.py          |  69 ++++-
+ versions/v3/tests/test_ingest_health_11dec.py | 244 ++++++++++++++++++
+ versions/v3/tests/test_optimisations.py       |   9 +-
+ versions/v3/tools/check_ingest.py             |  83 ++++++
+ versions/v3/wp3_live/shm_ingest_client.py     |  79 +++++-
+ 8 files changed, 574 insertions(+), 29 deletions(-)
+ create mode 100644 versions/v3/tests/test_ingest_health_11dec.py
+ create mode 100644 versions/v3/tools/check_ingest.py
+
+diff --git a/docs/LAYERED_CLOUD_RUNBOOK.md b/docs/LAYERED_CLOUD_RUNBOOK.md
+index 61d6936..4e1ef91 100644
+--- a/docs/LAYERED_CLOUD_RUNBOOK.md
++++ b/docs/LAYERED_CLOUD_RUNBOOK.md
+@@ -26,3 +26,11 @@ The starting profile uses stride 3, 3 mm workspace voxels, 8 mm context voxels,
+ - The workspace is rebuilt from each selected set. The cached context is a coarse snapshot outside the workspace. Both fixed views are required to refresh it in a three-view setup. A changed pose calibration epoch or rejected camera set clears it, and it expires after three seconds without a refresh by default. A short occlusion hides geometry in the live cloud until that geometry is visible again.
+ - Compare with the original stitcher using the same capture settings, scene, wrist mode and GUI load. Score cloud p95 gap, p95 age of the oldest contributing frame, full-view coverage, pose p95 and point counts. Use a block removal and a short occlusion to check visibility behaviour.
+ - For the v2/v3 comparison, keep stride 3 and the point budgets fixed first. Use `background_refreshed` to split stitch timing between background refreshes and live-only frames. Then test stride 4 as a separate quality/rate trade-off. A smaller point budget helps readback and publication when the budget is reached; it does not remove the upstream voxel fusion work.
++
++## 11 Dec: camera readiness without ROS
++
++`python3 versions/v3/tools/check_ingest.py --wait 20` reads the C++ ingest's shared memory and prints, per camera,
++READY or MISSING with a reason (`no_frames_received`, `stream_stalled`, `frames_dropped_oversize`,
++`waiting_camera_info`), frame ages and receive counters. Exit code 0 = all listed views ready, 1 = not ready,
++2 = ingest not running. The same per-camera block is now in `/wp3_live/health` under `tier_c.cpp_ingest.views`,
++and `/wp3_live/ingest_health` carries `missing`, `rgb_rx`/`depth_rx`, ages, `dropped_oversize` and `bad_encoding`.
+diff --git a/versions/v3/ros2_ws/src/wp3_cpp_ingest/src/wp3_cpp_ingest_node.cpp b/versions/v3/ros2_ws/src/wp3_cpp_ingest/src/wp3_cpp_ingest_node.cpp
+index f10918b..fb483ee 100755
+--- a/versions/v3/ros2_ws/src/wp3_cpp_ingest/src/wp3_cpp_ingest_node.cpp
++++ b/versions/v3/ros2_ws/src/wp3_cpp_ingest/src/wp3_cpp_ingest_node.cpp
+@@ -5,6 +5,7 @@
+ #include "wp3_cpp_ingest/wp3_ingest_shm.hpp"
+ 
+ #include <fcntl.h>
++#include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <time.h>
+@@ -128,7 +129,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+     hb_timer_ = this->create_wall_timer(
+         std::chrono::milliseconds(100),
+         [this]() {
+-          if (shm_) {
++          if (owns_segment()) {
+             shm_->hdr.producer_heartbeat_mono_ns.store(monotonic_ns(), std::memory_order_release);
+           }
+         },
+@@ -151,7 +152,11 @@ class WP3CppIngestNode : public rclcpp::Node {
+ 
+   ~WP3CppIngestNode() override {
+     if (shm_) {
+-      shm_->hdr.ready.store(2u, std::memory_order_release);
++      // 11 Dec: only mark the segment shut down if it is still ours. A second ingest started on the same
++      // segment (relaunch while the old process was still exiting) re-initialises it with a new generation;
++      // the old process must not flip ready=2 under the new one, which made the live node see
++      // "shm_producer_offline" although the new ingest was running.
++      if (owns_segment()) shm_->hdr.ready.store(2u, std::memory_order_release);
+       g_shm_ptr.store(nullptr, std::memory_order_release);
+       munmap(shm_, sizeof(wp3_shm::ShmLayout));
+       shm_ = nullptr;
+@@ -174,6 +179,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+     std::ostringstream roles_json;
+     std::string missing;
+     int count = 0;
++    const bool owned = owns_segment();
+     for (size_t index = 0; index < configured_.size(); ++index) {
+       if (index > 0) roles_json << ',';
+       const bool rgb = fresh(last_rgb_[index]);
+@@ -188,22 +194,41 @@ class WP3CppIngestNode : public rclcpp::Node {
+         if (!depth) missing += "/depth";
+         if (!info) missing += "/camera_info";
+       }
++      const auto age_ms = [now](const auto& value) -> long long {
++        const int64_t received = value.load(std::memory_order_relaxed);
++        return received > 0 ? static_cast<long long>((now - received) / 1'000'000LL) : -1LL;
++      };
++      const auto& ch = shm_->cams[index];
+       roles_json << '"' << roles[index] << "\":{\"configured\":" << std::boolalpha << configured
+                  << ",\"rgb_recent\":" << rgb << ",\"depth_recent\":" << depth
+-                 << ",\"camera_info\":" << info << '}';
++                 << ",\"camera_info\":" << info
++                 << ",\"rgb_age_ms\":" << age_ms(last_rgb_[index])
++                 << ",\"depth_age_ms\":" << age_ms(last_depth_[index])
++                 << ",\"rgb_rx\":" << ch.rgb_rx_count.load(std::memory_order_relaxed)
++                 << ",\"depth_rx\":" << ch.depth_rx_count.load(std::memory_order_relaxed)
++                 << ",\"dropped_oversize\":" << ch.dropped_oversize.load(std::memory_order_relaxed)
++                 << ",\"bad_encoding\":" << bad_encoding_[index].load(std::memory_order_relaxed) << '}';
+     }
+-    const bool ready = count > 0 && missing.empty();
++    const bool ready = owned && count > 0 && missing.empty();
+     if (ready && !ready_logged_) {
+       RCLCPP_INFO(get_logger(), "Camera ingest ready: %d configured views", count);
+       ready_logged_ = true;
+     } else if (!ready) {
+       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Camera ingest waiting for: %s",
+-                           count > 0 ? missing.c_str() : "camera configuration");
++                           !owned ? "nothing (superseded by a newer wp3_cpp_ingest on the same segment; stop this one)"
++                                  : (count > 0 ? missing.c_str() : "camera configuration"));
+       ready_logged_ = false;
+     }
+     std_msgs::msg::String message;
+     message.data = std::string("{\"configured_ready\":") + (ready ? "true" : "false") +
+-        ",\"all_three_ready\":" + (ready && count == 3 ? "true" : "false") + ",\"views\":{" + roles_json.str() + "}}";
++        ",\"all_three_ready\":" + (ready && count == 3 ? "true" : "false") +
++        ",\"configured_views\":" + std::to_string(count) +
++        ",\"missing\":\"" + missing + "\"" +
++        ",\"owns_segment\":" + (owned ? "true" : "false") +
++        ",\"pid\":" + std::to_string(static_cast<long long>(getpid())) +
++        ",\"generation\":" + std::to_string(static_cast<unsigned long long>(my_generation_)) +
++        ",\"shm\":\"" + shm_name_ + "\"" +
++        ",\"views\":{" + roles_json.str() + "}}";
+     health_pub_->publish(message);
+   }
+ 
+@@ -224,6 +249,22 @@ class WP3CppIngestNode : public rclcpp::Node {
+     shm_ = static_cast<wp3_shm::ShmLayout*>(ptr);
+     g_shm_ptr.store(shm_, std::memory_order_release);
+ 
++    // 11 Dec: warn if another ingest is still alive on this segment (relaunch without pkill). It is
++    // superseded below (new generation) and stops writing, but two processes still double the camera load.
++    {
++      const auto& old = shm_->hdr;
++      const uint64_t old_pid = old.producer_pid;
++      const int64_t old_hb = old.producer_heartbeat_mono_ns.load(std::memory_order_acquire);
++      if (old.magic == wp3_shm::kMagic && old.ready.load(std::memory_order_acquire) == 1u && old_pid != 0 &&
++          old_pid != static_cast<uint64_t>(getpid()) && ::kill(static_cast<pid_t>(old_pid), 0) == 0 &&
++          monotonic_ns() - old_hb < 2'000'000'000LL) {
++        RCLCPP_WARN(this->get_logger(),
++                    "Another wp3_cpp_ingest (pid %llu) is still running on %s. This one takes over the segment and "
++                    "the old one stops writing; kill it to free CPU: pkill -f wp3_cpp_ingest_node before relaunching.",
++                    static_cast<unsigned long long>(old_pid), shm_name_.c_str());
++      }
++    }
++
+     // Mark not-ready while zeroing and writing header layout offsets
+     shm_->hdr.ready.store(0u, std::memory_order_release);
+     std::memset(static_cast<void*>(shm_), 0, sizeof(wp3_shm::ShmLayout));
+@@ -231,6 +272,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+     std::random_device rd;
+     uint64_t gen = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(monotonic_ns());
+     if (gen == 0) gen = 1;
++    my_generation_ = gen;
+ 
+     auto& h = shm_->hdr;
+     h.magic = wp3_shm::kMagic;
+@@ -256,7 +298,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+   }
+ 
+   void on_rgb(int cam_idx, const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
+-    if (!shm_ || cam_idx < 0 || cam_idx >= static_cast<int>(wp3_shm::kMaxCams)) return;
++    if (!owns_segment() || cam_idx < 0 || cam_idx >= static_cast<int>(wp3_shm::kMaxCams)) return;
+     auto& ch = shm_->cams[cam_idx];
+     const size_t nbytes = msg->data.size();
+     if (nbytes == 0 || nbytes > wp3_shm::kMaxRgbBytes) {
+@@ -291,6 +333,8 @@ class WP3CppIngestNode : public rclcpp::Node {
+     slot.seq.store(s + 2, std::memory_order_release);  // even = published
+     if (stamp_ns > 0 && (encoding == wp3_shm::kEncRgb8 || encoding == wp3_shm::kEncBgr8)) {
+       last_rgb_[cam_idx].store(rx_mono, std::memory_order_relaxed);
++    } else {
++      bad_encoding_[cam_idx].fetch_add(1, std::memory_order_relaxed);
+     }
+     ch.rgb_rx_count.fetch_add(1, std::memory_order_relaxed);
+     shm_->hdr.producer_heartbeat_mono_ns.store(rx_mono, std::memory_order_relaxed);
+@@ -298,7 +342,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+   }
+ 
+   void on_depth(int cam_idx, const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
+-    if (!shm_ || cam_idx < 0 || cam_idx >= static_cast<int>(wp3_shm::kMaxCams)) return;
++    if (!owns_segment() || cam_idx < 0 || cam_idx >= static_cast<int>(wp3_shm::kMaxCams)) return;
+     auto& ch = shm_->cams[cam_idx];
+     const size_t nbytes = msg->data.size();
+     if (nbytes == 0 || nbytes > wp3_shm::kMaxDepthBytes) {
+@@ -333,6 +377,8 @@ class WP3CppIngestNode : public rclcpp::Node {
+     slot.seq.store(s + 2, std::memory_order_release);
+     if (stamp_ns > 0 && (encoding == wp3_shm::kEnc16UC1 || encoding == wp3_shm::kEnc32FC1)) {
+       last_depth_[cam_idx].store(rx_mono, std::memory_order_relaxed);
++    } else {
++      bad_encoding_[cam_idx].fetch_add(1, std::memory_order_relaxed);
+     }
+     ch.depth_rx_count.fetch_add(1, std::memory_order_relaxed);
+     shm_->hdr.producer_heartbeat_mono_ns.store(rx_mono, std::memory_order_relaxed);
+@@ -340,7 +386,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+   }
+ 
+   void on_cinfo(int cam_idx, const sensor_msgs::msg::CameraInfo::ConstSharedPtr& msg) {
+-    if (!shm_ || cam_idx < 0 || cam_idx >= static_cast<int>(wp3_shm::kMaxCams)) return;
++    if (!owns_segment() || cam_idx < 0 || cam_idx >= static_cast<int>(wp3_shm::kMaxCams)) return;
+     if (msg->width == 0 || msg->height == 0 || msg->header.frame_id.empty() ||
+         !(std::isfinite(msg->k[0]) && std::isfinite(msg->k[4]) && msg->k[0] > 0 && msg->k[4] > 0)) return;
+     auto& ci = shm_->cams[cam_idx].cinfo;
+@@ -364,7 +410,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+   }
+ 
+   void on_joint(const sensor_msgs::msg::JointState::ConstSharedPtr& msg) {
+-    if (!shm_) return;
++    if (!owns_segment()) return;
+     const int64_t rx_ns = this->get_clock()->now().nanoseconds();
+     const int64_t stamp_ns =
+         static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
+@@ -387,7 +433,7 @@ class WP3CppIngestNode : public rclcpp::Node {
+   }
+ 
+   void on_gyro(const sensor_msgs::msg::Imu::ConstSharedPtr& msg) {
+-    if (!shm_) return;
++    if (!owns_segment()) return;
+     const int64_t rx_ns = this->get_clock()->now().nanoseconds();
+     const int64_t stamp_ns =
+         static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
+@@ -405,7 +451,23 @@ class WP3CppIngestNode : public rclcpp::Node {
+     slot.seq.store(s + 2, std::memory_order_release);
+   }
+ 
++  // True while this process is the producer the segment header names (see init_shm / destructor).
++  bool owns_segment() const {
++    if (!shm_) return false;
++    const bool mine = shm_->hdr.producer_generation == my_generation_ &&
++                      shm_->hdr.producer_pid == static_cast<uint64_t>(getpid());
++    if (!mine && !superseded_logged_.exchange(true)) {
++      RCLCPP_ERROR(get_logger(),
++                   "wp3_cpp_ingest superseded: a newer ingest re-initialised %s. This process stops writing frames; "
++                   "stop it (Ctrl+C / pkill -f wp3_cpp_ingest_node).", shm_name_.c_str());
++    }
++    return mine;
++  }
++
+   std::string shm_name_;
++  uint64_t my_generation_{0};
++  mutable std::atomic<bool> superseded_logged_{false};
++  std::array<std::atomic<uint64_t>, wp3_shm::kMaxCams> bad_encoding_{{0, 0, 0}};
+   int shm_fd_{-1};
+   wp3_shm::ShmLayout* shm_{nullptr};
+   rclcpp::CallbackGroup::SharedPtr cb_group_;
+@@ -435,7 +497,8 @@ int main(int argc, char** argv) {
+   } catch (const std::exception& e) {
+     fprintf(stderr, "[wp3_cpp_ingest] FATAL: %s\n", e.what());
+     if (auto* p = g_shm_ptr.load(std::memory_order_acquire)) {
+-      p->hdr.ready.store(2u, std::memory_order_release);
++      // Only if the segment still names this process (never shut down a newer ingest's segment).
++      if (p->hdr.producer_pid == static_cast<uint64_t>(getpid())) p->hdr.ready.store(2u, std::memory_order_release);
+     }
+     rclcpp::shutdown();
+     return 1;
+diff --git a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py
+index 5d81b57..0e6f427 100644
+--- a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py
++++ b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py
+@@ -133,7 +133,9 @@ class LayeredCloudNode(Node):
+         self._pub_cloud = self.create_publisher(UInt8MultiArray, options['cloud_topic'], display_qos)
+         self._pub_metrics = self.create_publisher(String, '/wp3_live/layered_cloud_metrics', 20)
+         self._render_group = MutuallyExclusiveCallbackGroup()
+-        self.create_timer(1.0 / options['poll_hz'], self._render_latest, callback_group=self._render_group)
++        self._render_guard = os.environ.get('WP3_TICK_GUARD', '1').strip().lower() not in ('0', 'false', 'off', 'no')
++        self._render_errors_in_row = 0
++        self.create_timer(1.0 / options['poll_hz'], self._render_guarded, callback_group=self._render_group)
+         self.get_logger().info(f'Layered cloud: {stitcher.backend}, stride={stitcher.stride}, '
+                                f'ROI voxel={stitcher.voxel_roi_m * 1000:g} mm, '
+                                f'context voxel={stitcher.voxel_env_m * 1000:g} mm, one compute callback')
+@@ -282,6 +284,26 @@ class LayeredCloudNode(Node):
+         self._owned_pixels.clear()
+         self._last_anchor = 0
+ 
++    def _render_guarded(self) -> None:
++        """11 Dec: an exception in the timer callback used to end executor.spin() and the cloud process with it
++        (a GPU error, a frame changing size). Now that render is skipped and reported ('render_error'); 200 in a
++        row (about 2 s at 120 Hz) still stops the process. WP3_TICK_GUARD=0 restores the old behaviour."""
++        try:
++            self._render_latest()
++            self._render_errors_in_row = 0
++        except Exception as exc:  # noqa: BLE001
++            if not self._render_guard:
++                raise
++            self._render_errors_in_row += 1
++            self.get_logger().error(f'cloud render failed ({self._render_errors_in_row} in a row): {exc!r}',
++                                    throttle_duration_sec=2.0)
++            try:
++                self._report('render_error', error=repr(exc)[:200], in_row=self._render_errors_in_row)
++            except Exception:  # noqa: BLE001
++                pass
++            if self._render_errors_in_row >= 200:
++                raise
++
+     def _render_latest(self) -> None:
+         started = perf_counter_ns()
+         now = self.get_clock().now().nanoseconds
+diff --git a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
+index e036765..a924b17 100644
+--- a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
++++ b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
+@@ -363,6 +363,13 @@ class WP3LivePerceptionNode(Node):
+         self._sensor_cb_group = ReentrantCallbackGroup()
+         self._tick_cb_group = MutuallyExclusiveCallbackGroup()
+         self._tick_lock = threading.Lock()
++        self._tick_guard = os.environ.get("WP3_TICK_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
++        try:
++            self._tick_guard_max = max(1, int(os.environ.get("WP3_TICK_GUARD_MAX", "50")))
++        except ValueError:
++            self._tick_guard_max = 50
++        self._tick_errors_in_row = 0
++        self._tick_errors_total = 0
+         self._finish_lock = threading.Lock()          # tracker + publish; shared with the Lever 5 collector
+ 
+         # Lever 3: pin the node (and every thread it has started so far) before the heavy workers start
+@@ -591,13 +598,16 @@ class WP3LivePerceptionNode(Node):
+         """Event-driven sub-ms watcher waking _tick via GuardCondition when wp3_cpp_ingest publishes new frames."""
+         while not self._shm_stop.is_set():
+             client = self._shm_client
+-            if client is not None and client.is_connected:
+-                gseq = client.global_frame_seq()
+-                if gseq != self._shm_last_global_seq:
+-                    self._shm_last_global_seq = gseq
+-                    now_ns = time.monotonic_ns()
+-                    if (now_ns - self._last_tick_end_ns) >= self._min_trigger_gap_ns and self._pair_gc is not None:
+-                        self._pair_gc.trigger()
++            try:
++                if client is not None and client.is_connected:
++                    gseq = client.global_frame_seq()
++                    if gseq != self._shm_last_global_seq:
++                        self._shm_last_global_seq = gseq
++                        now_ns = time.monotonic_ns()
++                        if (now_ns - self._last_tick_end_ns) >= self._min_trigger_gap_ns and self._pair_gc is not None:
++                            self._pair_gc.trigger()
++            except Exception:  # noqa: BLE001 - 11 Dec: an ingest restart must not kill the wake-up thread for good
++                self._shm_stop.wait(0.05)
+             self._shm_stop.wait(0.0005)
+ 
+     def _drain_shm_aux(self) -> None:
+@@ -693,6 +703,26 @@ class WP3LivePerceptionNode(Node):
+             "ingest": "cpp_shm",
+         }
+ 
++    def _cpp_ingest_health(self) -> dict[str, Any]:
++        """/wp3_live/health ``cpp_ingest`` block. 11 Dec: adds per-camera ``views`` (ready, missing, reason, frame
++        ages, receive counters) read from shared memory, so a camera the ingest never received (the tripod at
++        start-up) shows up in the health topic with a reason. Diagnostic only; never fails the tick."""
++        client = self._shm_client
++        if client is None:
++            return {"connected": False, "enabled": False}
++        try:
++            tel = dict(client.check_health()[1])
++        except Exception as exc:  # noqa: BLE001
++            return {"connected": False, "error": repr(exc)}
++        if tel.get("connected"):
++            try:
++                roles = ["wrist", "side"] + (["third"] if self.third_ns else [])
++                tel["views"] = {r: client.view_status(r) for r in roles}
++                tel["all_views_ready"] = all(v.get("ready") for v in tel["views"].values())
++            except Exception as exc:  # noqa: BLE001 - health must never take the node down
++                tel["views_error"] = repr(exc)
++        return tel
++
+     def _cross_view_max_back_ns(self) -> int:
+         # Cross-view pairing may pick an older complete pair only within the cross-view skew budget.
+         return int(self.cfg.thresholds.max_cross_view_skew_s * 1e9)
+@@ -707,9 +737,6 @@ class WP3LivePerceptionNode(Node):
+         """
+         if self._use_cpp_ingest:
+             return self._select_pair_shm(role, now_s, target_stamp_ns)
+-        if self._use_cpp_ingest:
+-            sel_new, _ = self._select_pair_shm(role, self._now_s())
+-            return sel_new if sel_new is not None else base
+         with self._latest_lock:
+             buf = self._latest[role]
+             rgb, depth, cinfo = buf["rgb"], buf["depth"], buf["cinfo"]
+@@ -907,6 +934,26 @@ class WP3LivePerceptionNode(Node):
+             return
+         try:
+             self._tick_impl()
++            self._tick_errors_in_row = 0
++        except Exception as exc:  # noqa: BLE001
++            # 11 Dec: an exception in a timer callback propagates out of executor.spin() and kills the whole node
++            # (one bad frame, a camera changing resolution mid-run, an ingest restart race). Now the tick is
++            # skipped (nothing is published for it, exactly as if the frame never came) and logged; after
++            # WP3_TICK_GUARD_MAX consecutive failures it re-raises, so a permanent fault still stops the node
++            # as before. WP3_TICK_GUARD=0 restores the old crash-on-first-error behaviour.
++            if not self._tick_guard:
++                raise
++            self._tick_errors_in_row = getattr(self, "_tick_errors_in_row", 0) + 1
++            self._tick_errors_total = getattr(self, "_tick_errors_total", 0) + 1
++            self._last_gpu_telemetry["tick_errors"] = {"total": self._tick_errors_total,
++                                                       "in_row": self._tick_errors_in_row, "last": repr(exc)[:200]}
++            self.get_logger().error(
++                f"tick failed ({self._tick_errors_in_row} in a row, {self._tick_errors_total} total): {exc!r}",
++                throttle_duration_sec=2.0,
++            )
++            if self._tick_errors_in_row >= self._tick_guard_max:
++                self.get_logger().fatal(f"{self._tick_errors_in_row} consecutive tick failures; stopping the node")
++                raise
+         finally:
+             self._tick_lock.release()
+ 
+@@ -1179,7 +1226,7 @@ class WP3LivePerceptionNode(Node):
+             "gpu_telemetry": self._last_gpu_telemetry,
+             "tier_c": {
+                 "cpp_core": cpp_core_status(),
+-                "cpp_ingest": (self._shm_client.check_health()[1] if self._shm_client is not None else {"connected": False, "enabled": False}),
++                "cpp_ingest": self._cpp_ingest_health(),
+             },
+         })))
+ 
+diff --git a/versions/v3/tests/test_ingest_health_11dec.py b/versions/v3/tests/test_ingest_health_11dec.py
+new file mode 100644
+index 0000000..19c4de3
+--- /dev/null
++++ b/versions/v3/tests/test_ingest_health_11dec.py
+@@ -0,0 +1,244 @@
++"""11 Dec 2026: C++ ingest readiness from shared memory (tripod missing at start-up) and the flaky-test fix.
++
++A tiny C++ producer built from the real ``wp3_ingest_shm.hpp`` writes the segment, so the Python offsets are
++checked against the compiler's layout, not against a hand-written copy. Skipped when g++ is missing.
++"""
++from __future__ import annotations
++
++import os
++import shutil
++import subprocess
++import sys
++import time
++import uuid
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from wp3_live.shm_ingest_client import ShmIngestClient  # noqa: E402
++
++HPP_DIR = ROOT / "ros2_ws" / "src" / "wp3_cpp_ingest" / "include"
++
++PRODUCER = r'''
++#include "wp3_cpp_ingest/wp3_ingest_shm.hpp"
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++static int64_t mono() { timespec ts{}; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
++// argv: shm_name wrist_age_ms tripod_mode(none|stale|oversize|ok) generation
++int main(int argc, char** argv) {
++  if (argc < 5) return 2;
++  std::string name = argv[1];
++  int fd = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
++  if (fd < 0 || ftruncate(fd, sizeof(wp3_shm::ShmLayout)) != 0) return 3;
++  auto* s = static_cast<wp3_shm::ShmLayout*>(mmap(nullptr, sizeof(wp3_shm::ShmLayout), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++  std::memset(static_cast<void*>(s), 0, sizeof(wp3_shm::ShmLayout));
++  auto& h = s->hdr;
++  h.magic = wp3_shm::kMagic; h.layout_version = wp3_shm::kLayoutVersion;
++  h.header_bytes = sizeof(wp3_shm::ShmHeader); h.total_bytes = sizeof(wp3_shm::ShmLayout);
++  h.producer_pid = getpid(); h.producer_generation = std::strtoull(argv[4], nullptr, 10);
++  h.off_cams = offsetof(wp3_shm::ShmLayout, cams); h.stride_cam = sizeof(wp3_shm::CameraChannel);
++  h.off_cam_cinfo = offsetof(wp3_shm::CameraChannel, cinfo); h.off_cam_rgb = offsetof(wp3_shm::CameraChannel, rgb);
++  h.stride_rgb = sizeof(wp3_shm::RgbSlot); h.off_rgb_data = offsetof(wp3_shm::RgbSlot, data);
++  h.off_cam_depth = offsetof(wp3_shm::CameraChannel, depth); h.stride_depth = sizeof(wp3_shm::DepthSlot);
++  h.off_depth_data = offsetof(wp3_shm::DepthSlot, data); h.off_joints = offsetof(wp3_shm::ShmLayout, joints);
++  h.stride_joint = sizeof(wp3_shm::JointSlot); h.off_gyro = offsetof(wp3_shm::ShmLayout, gyro);
++  h.stride_gyro = sizeof(wp3_shm::GyroSlot);
++  const int64_t now = mono();
++  auto put = [&](int cam, int64_t age_ns) {
++    auto& ch = s->cams[cam];
++    ch.rgb[0].stamp_ns = 1000; ch.rgb[0].rx_mono_ns = now - age_ns; ch.rgb[0].width = 4; ch.rgb[0].height = 2;
++    ch.rgb[0].step = 12; ch.rgb[0].data_bytes = 24; ch.rgb[0].encoding_code = wp3_shm::kEncRgb8; ch.rgb[0].seq.store(2);
++    ch.depth[0].stamp_ns = 1000; ch.depth[0].rx_mono_ns = now - age_ns; ch.depth[0].width = 4; ch.depth[0].height = 2;
++    ch.depth[0].step = 8; ch.depth[0].data_bytes = 16; ch.depth[0].encoding_code = wp3_shm::kEnc16UC1; ch.depth[0].seq.store(2);
++    ch.rgb_rx_count.store(30); ch.depth_rx_count.store(31);
++    ch.cinfo.valid = 1; ch.cinfo.width = 4; ch.cinfo.height = 2; ch.cinfo.K[0] = 1; ch.cinfo.K[4] = 1; ch.cinfo.seq.store(2);
++  };
++  put(0, std::atoll(argv[2]) * 1000000LL);
++  std::string mode = argv[3];
++  if (mode == "stale") put(1, 5000000000LL);
++  if (mode == "ok") put(1, 0);
++  if (mode == "oversize") s->cams[1].dropped_oversize.store(12);
++  h.producer_heartbeat_mono_ns.store(now);
++  h.ready.store(1u);
++  munmap(s, sizeof(wp3_shm::ShmLayout));
++  close(fd);
++  return 0;
++}
++'''
++
++
++@pytest.fixture(scope="module")
++def producer(tmp_path_factory):
++    cxx = shutil.which("g++") or shutil.which("c++")
++    if cxx is None:
++        pytest.skip("no C++ compiler")
++    d = tmp_path_factory.mktemp("shmprod")
++    src = d / "prod.cpp"
++    src.write_text(PRODUCER)
++    exe = d / "prod"
++    subprocess.run([cxx, "-std=c++17", "-O0", f"-I{HPP_DIR}", str(src), "-o", str(exe), "-lrt"], check=True)
++    return exe
++
++
++@pytest.fixture
++def shm_name():
++    name = f"/wp3_test_ingest_{uuid.uuid4().hex[:10]}"
++    yield name
++    try:
++        os.unlink(f"/dev/shm{name}")
++    except FileNotFoundError:
++        pass
++
++
++def _make(producer, name, wrist_age_ms, tripod_mode, gen=7):
++    subprocess.run([str(producer), name, str(wrist_age_ms), tripod_mode, str(gen)], check=True)
++
++
++@pytest.mark.parametrize("mode,reason", [
++    ("none", "no_frames_received"),
++    ("stale", "stream_stalled"),
++    ("oversize", "frames_dropped_oversize"),
++])
++def test_view_status_explains_missing_tripod(producer, shm_name, mode, reason):
++    _make(producer, shm_name, 10, mode)
++    c = ShmIngestClient(shm_name=shm_name)
++    assert c.connect()
++    w = c.view_status("wrist")
++    assert w["ready"] and w["rgb_rx"] == 30 and w["depth_rx"] == 31 and w["camera_info"]
++    assert 0 <= w["rgb_age_ms"] < 1000
++    t = c.view_status("tripod")
++    assert not t["ready"] and t["reason"] == reason
++    if mode == "oversize":
++        assert t["dropped_oversize"] == 12
++    c.close()
++
++
++def test_view_status_ready_and_check_ingest_cli(producer, shm_name):
++    _make(producer, shm_name, 10, "ok")
++    c = ShmIngestClient(shm_name=shm_name)
++    assert c.connect()
++    assert c.view_status("tripod")["ready"] and c.view_status("side")["ready"]
++    assert c.view_status("third")["reason"] == "no_frames_received"
++    assert c.view_status("bogus")["reason"] == "unknown_role"
++    c.close()
++    sys.path.insert(0, str(ROOT / "tools"))
++    import check_ingest
++    assert check_ingest.main(["--shm", shm_name, "--views", "wrist,tripod"]) == 0
++    assert check_ingest.main(["--shm", shm_name, "--views", "wrist,tripod,third"]) == 1
++    assert check_ingest.main(["--shm", "/wp3_does_not_exist_x", "--views", "wrist"]) == 2
++    t0 = time.monotonic()
++    assert check_ingest.main(["--shm", shm_name, "--views", "third", "--wait", "0.6"]) == 1
++    assert time.monotonic() - t0 >= 0.5
++
++
++def test_client_follows_producer_restart(producer, shm_name):
++    """A relaunched ingest re-initialises the segment with a new generation: the client re-attaches."""
++    _make(producer, shm_name, 10, "ok", gen=7)
++    c = ShmIngestClient(shm_name=shm_name)
++    assert c.connect() and c.producer_generation == 7
++    _make(producer, shm_name, 10, "none", gen=8)
++    alive, tel = c.check_health()
++    assert tel["connected"] and c.producer_generation == 8 and c.generation_changes == 1
++    assert c.view_status("tripod")["reason"] == "no_frames_received"
++    c.close()
++
++
++def test_cpp_ingest_source_guards_superseded_producer():
++    """Static check of the C++ fix (no ROS 2 here to build it): an old ingest never flips ready=2 or writes frames
++    once a newer ingest owns the segment."""
++    src = (ROOT / "ros2_ws/src/wp3_cpp_ingest/src/wp3_cpp_ingest_node.cpp").read_text()
++    assert "bool owns_segment() const" in src
++    assert src.count("if (!owns_segment()") >= 5            # rgb, depth, cinfo, joint, gyro
++    assert "if (owns_segment()) shm_->hdr.ready.store(2u" in src
++    assert "p->hdr.producer_pid == static_cast<uint64_t>(getpid())" in src
++    assert '\\"missing\\":' in src and '\\"rgb_rx\\":' in src
++
++
++def _live_node_class():
++    sys.path.insert(0, str(ROOT / "tests"))
++    sys.path.insert(0, str(ROOT / "ros2_ws/src/wp3_live_perception"))
++    import ros_stubs
++    with ros_stubs.stubbed():
++        import rclpy.node
++        rclpy.node.Node = type("Node", (object,), {})      # real base class, so the node class is a real class
++        import importlib
++        mod = importlib.import_module("wp3_live_perception.live_node")
++        mod = importlib.reload(mod)
++    return mod.WP3LivePerceptionNode
++
++
++class _FakeLogger:
++    def __init__(self):
++        self.errors, self.fatals = [], []
++
++    def error(self, msg, **_kw):
++        self.errors.append(msg)
++
++    def fatal(self, msg, **_kw):
++        self.fatals.append(msg)
++
++
++def _fake_node(cls, impl, guard=True, guard_max=3):
++    import threading
++    node = cls.__new__(cls)
++    node._tick_lock = threading.Lock()
++    node._tick_guard, node._tick_guard_max = guard, guard_max
++    node._tick_errors_in_row = node._tick_errors_total = 0
++    node._last_gpu_telemetry = {}
++    log = _FakeLogger()
++    node.get_logger = lambda: log
++    node._tick_impl = impl
++    return node, log
++
++
++def test_tick_guard_survives_transient_errors_and_stops_on_persistent_ones():
++    cls = _live_node_class()
++    calls = {"n": 0}
++
++    def flaky():
++        calls["n"] += 1
++        if calls["n"] in (1, 2):
++            raise ValueError("camera changed resolution")
++
++    node, log = _fake_node(cls, flaky)
++    node._tick(); node._tick(); node._tick()
++    assert calls["n"] == 3 and node._tick_errors_in_row == 0 and node._tick_errors_total == 2
++    assert len(log.errors) == 2 and node._last_gpu_telemetry["tick_errors"]["total"] == 2
++    assert not node._tick_lock.locked()
++
++    def broken():
++        raise RuntimeError("permanent")
++
++    node2, log2 = _fake_node(cls, broken, guard_max=3)
++    node2._tick(); node2._tick()
++    with pytest.raises(RuntimeError):
++        node2._tick()                                     # 3rd in a row: re-raised, node stops as before
++    assert log2.fatals and not node2._tick_lock.locked()
++
++    node3, _ = _fake_node(cls, broken, guard=False)       # WP3_TICK_GUARD=0: old behaviour
++    with pytest.raises(RuntimeError):
++        node3._tick()
++
++
++def test_health_block_reports_views_and_never_raises(producer, shm_name):
++    cls = _live_node_class()
++    _make(producer, shm_name, 10, "none")
++    node = cls.__new__(cls)
++    node._shm_client = ShmIngestClient(shm_name=shm_name)
++    node.third_ns = ""
++    h = node._cpp_ingest_health()
++    assert h["connected"] and set(h["views"]) == {"wrist", "side"} and h["all_views_ready"] is False
++    assert h["views"]["side"]["reason"] == "no_frames_received"
++    node._shm_client.check_health = lambda: (_ for _ in ()).throw(ValueError("mmap closed or invalid"))
++    assert node._cpp_ingest_health()["connected"] is False
++    node._shm_client = None
++    assert node._cpp_ingest_health() == {"connected": False, "enabled": False}
+diff --git a/versions/v3/tests/test_optimisations.py b/versions/v3/tests/test_optimisations.py
+index 16fc383..93c5f28 100644
+--- a/versions/v3/tests/test_optimisations.py
++++ b/versions/v3/tests/test_optimisations.py
+@@ -153,6 +153,10 @@ def test_temporal_skip_refresh_invalidation_and_warm_start():
+     assert len(r1.poses) == 2 and not r1.evidence_log.get("temporal_cache_hit")
+ 
+     # Frames 2..4: stationary cache hits (zero proposal compute; full-FOV dual synthetic ROI << cold)
++    # 11 Dec: the hit is proven by temporal_cache_hit and proposals_and_rgb_ms == 0 (deterministic). The wall-clock
++    # checks used to be per frame (< 30 ms and < the cold frame each time), which flaked when one frame met a GC
++    # pause or a loaded CPU. Now the fastest of the three hits must beat the cold frame, with a generous bound.
++    hit_ms = []
+     for k in (2, 3, 4):
+         rk = run_perception_epoch(
+             wrist=ViewInput("wrist", cam_w, rw, dw, Tw, k * 100, k * 100),
+@@ -162,8 +166,9 @@ def test_temporal_skip_refresh_invalidation_and_warm_start():
+         assert rk.evidence_log.get("temporal_cache_hit") is True
+         assert len(rk.poses) == 2 and rk.stamp_ns == k * 100
+         assert rk.stage_timings_ms["proposals_and_rgb_ms"] == 0.0
+-        assert rk.stage_timings_ms["total_ms"] < 30.0
+-        assert rk.stage_timings_ms["total_ms"] < r1.stage_timings_ms["total_ms"]
++        hit_ms.append(rk.stage_timings_ms["total_ms"])
++    assert min(hit_ms) < 60.0
++    assert min(hit_ms) < r1.stage_timings_ms["total_ms"]
+ 
+     # Frame 5: exceeds max_skips=3 -> forced full refresh WITH warm-start hit!
+     r5 = run_perception_epoch(
+diff --git a/versions/v3/tools/check_ingest.py b/versions/v3/tools/check_ingest.py
+new file mode 100644
+index 0000000..c03c461
+--- /dev/null
++++ b/versions/v3/tools/check_ingest.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++"""Check (and optionally wait for) the C++ ingest's cameras straight from shared memory (11 Dec 2026).
++
++No ROS needed, read-only, safe to run while the twin is live. Use it after launching with ``--cpp-ingest on``
++to see why a camera (usually the tripod at start-up) is missing, instead of guessing:
++
++    python3 tools/check_ingest.py                          # one-shot table for wrist, tripod, third
++    python3 tools/check_ingest.py --wait 20                # wait up to 20 s for every listed view (exit 0 = ready)
++    python3 tools/check_ingest.py --views wrist,tripod     # two-camera run
++    python3 tools/check_ingest.py --watch                  # refresh once a second until Ctrl+C
++
++Reasons printed per view:
++  no_frames_received       topic never arrived: camera node not running, wrong namespace, or USB enumeration
++  stream_stalled           frames arrived, then stopped (USB drop / camera node crash): restart that camera
++  frames_dropped_oversize  above 1280x720: change the camera profile
++  waiting_camera_info      frames OK but no valid CameraInfo yet
++Exit code: 0 all listed views ready, 1 not ready (or timed out), 2 ingest not running.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import sys
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from wp3_live.shm_ingest_client import ShmIngestClient  # noqa: E402
++
++
++def snapshot(client: ShmIngestClient, views: list[str], max_age_ms: float) -> tuple[int, dict]:
++    alive, tel = client.check_health()
++    if not tel.get("connected"):
++        return 2, {"ingest": tel}
++    per = {v: client.view_status(v, max_age_ms=max_age_ms) for v in views}
++    code = 0 if alive and all(p["ready"] for p in per.values()) else 1
++    return code, {"ingest": tel, "views": per}
++
++
++def render(rep: dict) -> str:
++    ing = rep["ingest"]
++    if not ing.get("connected"):
++        return f"ingest NOT RUNNING ({ing.get('reason')}, {ing.get('shm')}): start it with --cpp-ingest on"
++    lines = [f"ingest pid {ing['producer_pid']} heartbeat {ing['heartbeat_age_ms']} ms"
++             f"{'' if ing.get('alive') else '  <-- STALE (ingest hung or killed)'}"]
++    for name, v in rep["views"].items():
++        state = "READY" if v["ready"] else f"MISSING {','.join(v.get('missing', []))} ({v.get('reason', '')})"
++        lines.append(f"  {name:7s} {state:55s} rgb age {v.get('rgb_age_ms')} ms rx {v.get('rgb_rx')} | "
++                     f"depth age {v.get('depth_age_ms')} ms rx {v.get('depth_rx')} | info {v.get('camera_info')}"
++                     f" | oversize {v.get('dropped_oversize')}")
++    return "\n".join(lines)
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--views", default="wrist,tripod,third")
++    ap.add_argument("--shm", default="", help="segment name (default /wp3_ingest_v1_d$ROS_DOMAIN_ID)")
++    ap.add_argument("--max-age-ms", type=float, default=1000.0)
++    ap.add_argument("--wait", type=float, default=0.0, help="seconds to wait for all views (0 = one-shot)")
++    ap.add_argument("--watch", action="store_true")
++    ap.add_argument("--json", action="store_true")
++    a = ap.parse_args(argv)
++    views = [v.strip() for v in a.views.split(",") if v.strip()]
++    client = ShmIngestClient(shm_name=a.shm)
++    deadline = time.monotonic() + max(0.0, a.wait)
++    try:
++        while True:
++            code, rep = snapshot(client, views, a.max_age_ms)
++            done = code == 0 or (not a.watch and time.monotonic() >= deadline)
++            if done or a.watch:
++                print(json.dumps(rep, indent=1) if a.json else render(rep), flush=True)
++            if done and not a.watch:
++                return code
++            time.sleep(1.0 if a.watch else 0.25)
++    except KeyboardInterrupt:
++        return 1
++    finally:
++        client.close()
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/versions/v3/wp3_live/shm_ingest_client.py b/versions/v3/wp3_live/shm_ingest_client.py
+index fefefe0..c6e20e0 100755
+--- a/versions/v3/wp3_live/shm_ingest_client.py
++++ b/versions/v3/wp3_live/shm_ingest_client.py
+@@ -93,6 +93,7 @@ class ShmIngestClient:
+         self._last_joint_seq_seen: dict[int, int] = {}
+         self._last_gyro_seq_seen: dict[int, int] = {}
+         self._cam_models: dict[int, tuple[int, CameraModel]] = {}
++        self._retired: list[tuple[int, mmap.mmap]] = []
+         self.torn_retries: int = 0
+         self.torn_drops: int = 0
+         self.generation_changes: int = 0
+@@ -106,6 +107,16 @@ class ShmIngestClient:
+         return self._producer_generation
+ 
+     def close(self) -> None:
++        for fd, mm in self._retired:
++            try:
++                mm.close()
++            except Exception:
++                pass
++            try:
++                os.close(fd)
++            except Exception:
++                pass
++        self._retired.clear()
+         if self._mm is not None:
+             try:
+                 self._mm.close()
+@@ -139,7 +150,17 @@ class ShmIngestClient:
+             os.close(fd)
+             return False
+ 
+-        self.close()
++        # 11 Dec: on a producer restart keep the old mapping alive until close(). Another thread (the node's
++        # wake-up watcher, the health publisher) may be reading it right now; closing it under them raised
++        # "mmap closed or invalid" and killed that thread. The old mapping is the same /dev/shm object anyway.
++        if self._mm is not None:
++            self._retired.append((self._fd, self._mm))
++            while len(self._retired) > 4:     # bounded: free the oldest fd (its mapping is closed by GC)
++                old_fd, _ = self._retired.pop(0)
++                try:
++                    os.close(old_fd)
++                except OSError:
++                    pass
+         self._fd = fd
+         self._mm = mm
+         self._producer_pid = int(pid)
+@@ -188,10 +209,62 @@ class ShmIngestClient:
+             "shm": self.shm_path,
+         }
+ 
++    def view_status(self, role: str, max_age_ms: float = 1000.0, now_mono_ns: int | None = None) -> dict[str, Any]:
++        """Per-camera readiness straight from shared memory (11 Dec 2026; no ROS needed).
++
++        Mirrors the C++ ``/wp3_live/ingest_health`` test: a view is ``ready`` when its newest RGB and depth frames
++        were received within ``max_age_ms`` (producer CLOCK_MONOTONIC) and valid CameraInfo was written. Adds the
++        receive counters so a camera that never sent anything (``rgb_rx == 0``), sent oversize frames or stalled
++        can be told apart. Read-only; never changes the stream.
++        """
++        out: dict[str, Any] = {"role": role, "ready": False}
++        idx = _ROLE_TO_IDX.get(role)
++        if self._mm is None or idx is None:
++            out["reason"] = "not_connected" if idx is not None else "unknown_role"
++            return out
++        now = time.monotonic_ns() if now_mono_ns is None else int(now_mono_ns)
++        cam_base = self._offsets["off_cams"] + idx * self._offsets["stride_cam"]
++        rgb_rx, dep_rx, oversize = struct.unpack_from("<QQQ", self._mm, cam_base + 16)
++        cinfo_valid = struct.unpack_from("<I", self._mm, cam_base + self._offsets["off_cam_cinfo"] + 8)[0] == 1
++
++        def newest_age_ms(kind: str) -> float | None:
++            arr_off = cam_base + self._offsets["off_cam_rgb" if kind == "rgb" else "off_cam_depth"]
++            stride = self._offsets["stride_rgb" if kind == "rgb" else "stride_depth"]
++            newest = 0
++            for s_i in range(_NUM_SLOTS):
++                seq, stamp_ns, _rx, rx_mono = struct.unpack_from("<Qqqq", self._mm, arr_off + s_i * stride)
++                if seq >= 2 and (seq & 1) == 0 and stamp_ns > 0:
++                    newest = max(newest, int(rx_mono))
++            return None if newest <= 0 else round((now - newest) * 1e-6, 1)
++
++        rgb_age, dep_age = newest_age_ms("rgb"), newest_age_ms("depth")
++        rgb_ok = rgb_age is not None and rgb_age <= max_age_ms
++        dep_ok = dep_age is not None and dep_age <= max_age_ms
++        missing = [k for k, ok in (("rgb", rgb_ok), ("depth", dep_ok), ("camera_info", cinfo_valid)) if not ok]
++        out.update({
++            "ready": not missing, "missing": missing, "rgb_age_ms": rgb_age, "depth_age_ms": dep_age,
++            "camera_info": bool(cinfo_valid), "rgb_rx": int(rgb_rx), "depth_rx": int(dep_rx),
++            "dropped_oversize": int(oversize),
++        })
++        if missing:
++            if oversize and (not rgb_ok or not dep_ok):
++                out["reason"] = "frames_dropped_oversize"  # above 1280x720: change the camera profile
++            elif rgb_rx == 0 and dep_rx == 0:
++                out["reason"] = "no_frames_received"      # topic never arrived: camera node down or wrong namespace
++            elif not rgb_ok or not dep_ok:
++                out["reason"] = "stream_stalled"           # frames came, then stopped (USB drop / node crash)
++            else:
++                out["reason"] = "waiting_camera_info"
++        return out
++
+     def global_frame_seq(self) -> int:
+-        if self._mm is None:
++        mm = self._mm
++        if mm is None:
++            return 0
++        try:
++            return int(struct.unpack_from("<Q", mm, 48)[0])
++        except (ValueError, TypeError):      # closed by another thread (producer gone): no new frames
+             return 0
+-        return int(struct.unpack_from("<Q", self._mm, 48)[0])
+ 
+     def read_camera_model(self, role: str) -> CameraModel | None:
+         if self._mm is None:
+-- 
+2.43.0
+

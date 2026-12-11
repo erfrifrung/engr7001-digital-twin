@@ -1,0 +1,3387 @@
+From bf6c8d181cb630c24de7c749f5d3df4fe2079eed Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 08:50:20 +0000
+Subject: [PATCH] WP3: five opt-in speed-up levers (C++ policy + cloud kernels,
+ calib schedule, pinning, shm epoch worker)
+
+All levers are off by default and give bit-identical results:
+- WP3_CPP_POLICY=1: C++ deprojection/heightmap/cue/median kernels (policy p50 21 -> 15 ms)
+- WP3_CALIB_CHECK_MODE=stagger|background: calibration spikes 12 ms -> 0.2 ms
+- WP3_CPU_POSE/WP3_CPU_CLOUD/WP3_CPU_TICK_WORKER: CPU pinning
+- WP3_CPP_CLOUD=1: multi-core C++ stitcher, identical WP3C bytes (120k-pt cloud 495 -> 46 ms on a 4-core VM)
+- WP3_SHM_TICK=1: perception epoch in a shared-memory worker process with /dev/shm clean-up
+
+Adds bench/tick_replay_bench.py, tests/test_speedup_levers_11dec.py and docs/SPEEDUP_LEVERS_11DEC.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018ozauNCf4TcxAgW7vmz9bq
+---
+ versions/v3/bench/tick_replay_bench.py        | 312 +++++++++
+ versions/v3/cpp/build_cpp_core.sh             |  17 +-
+ versions/v3/cpp/wp3_cloud_kernels.cpp         | 606 +++++++++++++++++
+ versions/v3/cpp/wp3_cpp_core.cpp              |   7 +-
+ versions/v3/cpp/wp3_policy_kernels.cpp        | 627 ++++++++++++++++++
+ versions/v3/docs/SPEEDUP_LEVERS_11DEC.md      | 124 ++++
+ .../wp3_live_perception/layered_cloud_node.py |   6 +
+ .../wp3_live_perception/live_node.py          | 118 +++-
+ .../v3/tests/test_speedup_levers_11dec.py     | 273 ++++++++
+ versions/v3/wp3_live/affinity.py              |  96 +++
+ versions/v3/wp3_live/calib_check.py           |  86 ++-
+ versions/v3/wp3_live/cpp_policy.py            | 105 +++
+ versions/v3/wp3_live/fast_ops.py              |  10 +
+ versions/v3/wp3_live/geometry_cache.py        |   4 +-
+ versions/v3/wp3_live/gpu_env_stitcher.py      |  57 ++
+ versions/v3/wp3_live/heightmap_core.py        |   5 +-
+ versions/v3/wp3_live/policies.py              |  10 +-
+ versions/v3/wp3_live/proposals.py             |  72 +-
+ versions/v3/wp3_live/shm_tick.py              | 382 +++++++++++
+ 19 files changed, 2882 insertions(+), 35 deletions(-)
+ create mode 100644 versions/v3/bench/tick_replay_bench.py
+ create mode 100644 versions/v3/cpp/wp3_cloud_kernels.cpp
+ create mode 100644 versions/v3/cpp/wp3_policy_kernels.cpp
+ create mode 100644 versions/v3/docs/SPEEDUP_LEVERS_11DEC.md
+ create mode 100644 versions/v3/tests/test_speedup_levers_11dec.py
+ create mode 100644 versions/v3/wp3_live/affinity.py
+ create mode 100644 versions/v3/wp3_live/cpp_policy.py
+ create mode 100644 versions/v3/wp3_live/shm_tick.py
+
+diff --git a/versions/v3/bench/tick_replay_bench.py b/versions/v3/bench/tick_replay_bench.py
+new file mode 100644
+index 0000000..7db1625
+--- /dev/null
++++ b/versions/v3/bench/tick_replay_bench.py
+@@ -0,0 +1,312 @@
++"""Replay benchmark for the WP3 live pose tick (policy step + calibration check), no ROS and no lab hardware.
++
++Renders a deterministic 3-camera 848x480 sequence (wrist looking down, tripod and third oblique, as on the lab rig)
++with fresh sensor noise every frame, then runs exactly what ``_tick_impl`` runs per frame for the pose path:
++calibration plane check (rate-limited, as the node does) -> ``run_perception_epoch`` -> tracker update.
++
++It reports per-stage timings (p50/p95) and a pose digest so an optimisation can be A/B tested for speed AND for
++identical output. Use it to compare levers:
++
++    python3 bench/tick_replay_bench.py --frames 90 --out /tmp/base.json
++    WP3_FAST_POLICY=1 python3 bench/tick_replay_bench.py --frames 90 --out /tmp/fast.json --compare /tmp/base.json
++
++``--scene`` picks the object layout (lab4 = four blocks incl. a flush pair, like the 10/11 Dec lab table).
++``--npz DIR`` caches rendered frames so repeated runs skip rendering.
++"""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import os
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++
++V3 = Path(__file__).resolve().parents[1]
++if str(V3) not in sys.path:
++    sys.path.insert(0, str(V3))
++
++from bench.scenes import box, render  # noqa: E402
++from wp3_live import ViewInput, run_perception_epoch  # noqa: E402
++from wp3_live.calib_check import CalibrationMonitor  # noqa: E402
++from wp3_live.config import load_runtime_config  # noqa: E402
++from wp3_live.dwell_gate import DwellStatus  # noqa: E402
++from wp3_live.fusion_tracker import tracker_from_config  # noqa: E402
++from wp3_live.geometry_cache import CameraModelCache  # noqa: E402
++
++LIVE_CFG = V3 / "ros2_ws/src/wp3_live_perception/config/printed_jenga_live.json"
++H, L, W = 0.015, 0.075, 0.025
++
++
++def _look_at(pos, target=(0.0, 0.0, 0.0)):
++    pos = np.asarray(pos, float)
++    fwd = np.asarray(target, float) - pos
++    fwd /= np.linalg.norm(fwd)
++    right = np.cross(fwd, [0, 0, 1.0])
++    right /= np.linalg.norm(right)
++    down = np.cross(fwd, right)
++    down /= np.linalg.norm(down)
++    T = np.eye(4)
++    T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = right, down, fwd, pos
++    return T
++
++
++def lab_cameras(width=848, height=480):
++    """Wrist D435i ~0.48 m above the table, tripod ~0.64 m and third ~0.78 m oblique (10 Dec lab distances)."""
++    cache = CameraModelCache()
++    f = 0.7 * width   # ~D435 colour HFOV 69 deg
++    K = np.array([[f, 0, width / 2.0], [0, f, height / 2.0], [0, 0, 1.0]])
++    cw = cache.get("wrist", width, height, K, np.zeros(5), "wrist_color_optical_frame", 0.001)
++    Tw = np.array([[1.0, 0, 0, 0.0], [0, -1.0, 0, 0.0], [0, 0, -1.0, 0.48], [0, 0, 0, 1]])
++    cs = cache.get("tripod", width, height, K, np.zeros(5), "tripod_color_optical_frame", 0.001)
++    Ts = _look_at((-0.42, -0.36, 0.30))
++    ct = cache.get("third", width, height, K, np.zeros(5), "third_color_optical_frame", 0.001)
++    Tt = _look_at((0.50, -0.45, 0.38))
++    return (cw, Tw), (cs, Ts), (ct, Tt)
++
++
++def scene_objects(name: str):
++    col = (196, 170, 128)
++    if name == "lab4":    # two loose blocks + a flush pair (one oversized region -> partition path)
++        return [box(-0.07, -0.06, 15, 0, H, color=col), box(0.06, -0.07, -30, 0, H, color=col),
++                box(0.0, 0.05 - (W + 0.0004) / 2, 5, 0, H, color=col), box(0.0, 0.05 + (W + 0.0004) / 2, 5, 0, H, color=col)]
++    if name == "separated4":
++        return [box(-0.07, -0.06, 15, 0, H, color=col), box(0.06, -0.07, -30, 0, H, color=col),
++                box(-0.05, 0.07, 60, 0, H, color=col), box(0.07, 0.06, 90, 0, H, color=col)]
++    if name == "triple_stack":
++        return [box(-0.06, -0.05, 0, 0, H, color=col), box(0.0, 0.0 - W - 0.0005, 0, 0, H, color=col),
++                box(0.0, 0.0, 0, 0, H, color=col), box(0.0, W + 0.0005, 0, 0, H, color=col),
++                box(0.0, 0.0, 90, H, H, color=col)]
++    raise KeyError(name)
++
++
++def render_sequence(scene: str, frames: int, seed: int = 11, width=848, height=480):
++    rng = np.random.default_rng(seed)
++    cams = lab_cameras(width, height)
++    objs = scene_objects(scene)
++    noise = (0.0007, 0.0012, 0.0018)          # 10 Dec temporal sigma_Z per camera (wrist, tripod, third)
++    out = []
++    for _ in range(frames):
++        fr = {}
++        for (cam, T), role, nz in zip(cams, ("wrist", "tripod", "third"), noise):
++            rgb, d = render(cam, T, objs, rng, noise_m=nz, hole_frac=0.03, edge_drop=0.1)
++            fr[role] = (rgb, d)
++        out.append(fr)
++    return cams, out
++
++
++def load_or_render(args):
++    if args.npz:
++        p = Path(args.npz) / f"{args.scene}_{args.frames}_{args.width}x{args.height}.npz"
++        if p.exists():
++            z = np.load(p)
++            cams = lab_cameras(args.width, args.height)
++            frames = [{r: (z[f"{r}_rgb_{i}"], z[f"{r}_d_{i}"]) for r in ("wrist", "tripod", "third")}
++                      for i in range(args.frames)]
++            return cams, frames
++        cams, frames = render_sequence(args.scene, args.frames, width=args.width, height=args.height)
++        p.parent.mkdir(parents=True, exist_ok=True)
++        np.savez(p, **{f"{r}_{k}_{i}": fr[r][j] for i, fr in enumerate(frames)
++                       for r in ("wrist", "tripod", "third") for j, k in enumerate(("rgb", "d"))})
++        return cams, frames
++    return render_sequence(args.scene, args.frames, width=args.width, height=args.height)
++
++
++def pose_digest(epochs_tracks) -> tuple[str, list]:
++    rows = []
++    for ep, tracks in epochs_tracks:
++        rows.append({
++            "status": ep.status, "mode": ep.fallback_mode,
++            "poses": [[round(float(v), 9) for v in (*p.xy_m, p.z_top_m, p.yaw_rad, *p.dims_mm, p.fill)] for p in ep.poses],
++            "src": list(ep.pose_sources), "amb": len(ep.ambiguous_clusters),
++            "tracks": [[t.track_id, t.state, *[round(float(v), 9) for v in (*t.fit.xy_m, t.fit.z_top_m, t.fit.yaw_rad)]]
++                       for t in tracks],
++        })
++    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:16], rows
++
++
++def pct(a, q):
++    return round(float(np.percentile(np.asarray(a, float), q)), 3) if len(a) else None
++
++
++def _shm_finish(shm, tracker, now_list):
++    """Wait for the oldest in-flight epoch and run the tracker on it (bench helper for --shm-tick)."""
++    res = None
++    while res is None:
++        res = shm.poll(1.0)
++    epoch_id, ep, wms = res
++    now_s = now_list.pop(0)
++    tracks = tracker.update(ep.poses, ep.pose_sources, ep.stamp_ns, now_s, side_fresh_global=True,
++                            pose_side_visible=ep.pose_side_visible, free_space=ep.free_space)
++    return epoch_id, ep, wms, list(tracks)
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--scene", default="lab4")
++    ap.add_argument("--frames", type=int, default=60)
++    ap.add_argument("--width", type=int, default=848)
++    ap.add_argument("--height", type=int, default=480)
++    ap.add_argument("--policy", default="merged_corroborated")
++    ap.add_argument("--no-third", action="store_true")
++    ap.add_argument("--calib-check", choices=("on", "off"), default="on")
++    ap.add_argument("--calib-mode", choices=("inline", "stagger", "background"), default="inline",
++                    help="Lever 2 calibration check schedule")
++    ap.add_argument("--shm-tick", action="store_true",
++                    help="Lever 5: run the epoch in the shared-memory worker, overlapped with the next frame's calib check")
++    ap.add_argument("--shm-cpus", default="", help="CPU list for the shm worker, e.g. 1,7")
++    ap.add_argument("--main-load-ms", type=float, default=0.0,
++                    help="simulate the node's own per-tick Python work (decode, publish, overlay) holding the GIL")
++    ap.add_argument("--warmup", type=int, default=5)
++    ap.add_argument("--repeat", type=int, default=1, help="loop the sequence N times (timings over all loops)")
++    ap.add_argument("--npz", default="", help="cache dir for rendered frames")
++    ap.add_argument("--profile", action="store_true", help="cProfile the timed loop (top 30 by tottime)")
++    ap.add_argument("--set", action="append", default=[], metavar="KEY=JSON",
++                    help="RuntimeConfig override, e.g. --set enable_parallel_views=false")
++    ap.add_argument("--out", default="")
++    ap.add_argument("--compare", default="", help="baseline JSON from an earlier run: digest must match")
++    args = ap.parse_args(argv)
++
++    cams, frames = load_or_render(args)
++    (cw, Tw), (cs, Ts), (ct, Tt) = cams
++    overrides = {"enable_temporal_skip": False, "enable_v3_regions": False}
++    for kv in args.set:
++        k, v = kv.split("=", 1)
++        overrides[k] = json.loads(v)
++    cfg = load_runtime_config(str(LIVE_CFG), overrides=overrides)
++    tracker = tracker_from_config(cfg)
++    monitor = CalibrationMonitor(schedule=args.calib_mode)
++    dwell = DwellStatus(True, True, True, True, 0.0, 0.1, 0.2, 80.0, "ok")
++    ref = (0.5 * (cfg.roi_xyz_min[0] + cfg.roi_xyz_max[0]), 0.5 * (cfg.roi_xyz_min[1] + cfg.roi_xyz_max[1]), 0.0)
++
++    stages: dict[str, list[float]] = {}
++    tick_ms, calib_ms, policy_ms, track_ms = [], [], [], []
++    results = []
++    period_ns = int(1e9 / 30.0)
++    n_total = args.warmup + args.frames * args.repeat
++    prof = None
++    shm = None
++    pending: list = []
++    pending_now: list = []
++    t_wall0 = time.perf_counter()
++    if args.shm_tick:
++        from wp3_live.affinity import parse_cpu_list
++        from wp3_live.shm_tick import ShmTickWorker
++        shm = ShmTickWorker(cfg, max_inflight=1, cpu_list=parse_cpu_list(args.shm_cpus) or None)
++    for k in range(n_total):
++        i = k % args.frames
++        fr = frames[i]
++        stamp = 1_000_000_000 + k * period_ns
++        now_s = stamp * 1e-9 + 0.05
++        wv = ViewInput("wrist", cw, fr["wrist"][0], fr["wrist"][1], Tw, stamp, stamp)
++        sv = ViewInput("tripod", cs, fr["tripod"][0], fr["tripod"][1], Ts, stamp, stamp)
++        tv = None if args.no_third else ViewInput("third", ct, fr["third"][0], fr["third"][1], Tt, stamp, stamp)
++        if k == args.warmup and args.profile:
++            import cProfile
++            prof = cProfile.Profile()
++            prof.enable()
++        t0 = time.perf_counter()
++        if args.calib_check == "on":
++            monitor.begin_tick()
++            for role, vi in (("wrist", wv), ("side", sv), ("third", tv)):
++                if vi is not None:
++                    monitor.observe(role, now_s, vi.depth_raw, vi.cam.rays_f32, vi.cam.depth_scale_m, vi.T_table_cam,
++                                    ref_xyz_table=ref)
++        if args.main_load_ms > 0:
++            t_end = time.perf_counter() + args.main_load_ms * 1e-3
++            while time.perf_counter() < t_end:
++                pass
++        t1 = time.perf_counter()
++        if shm is not None:
++            # overlapped: hand frame k to the worker, then finish frame k-1 (its result is usually ready)
++            if shm.busy:
++                pending.append(_shm_finish(shm, tracker, pending_now))
++            shm.submit(wrist=wv, side=sv, third=tv, policy=args.policy, dwell=dwell, robot_links=None,
++                       epoch_id=k + 1, config=cfg)
++            pending_now.append(now_s)
++            t2 = time.perf_counter()
++            if k == n_total - 1:
++                while shm.inflight:
++                    pending.append(_shm_finish(shm, tracker, pending_now))
++            t3 = time.perf_counter()
++            if k == args.warmup - 1:
++                t_wall0 = time.perf_counter()
++            if k < args.warmup:
++                pending.clear()
++                continue
++            calib_ms.append((t1 - t0) * 1e3)
++            tick_ms.append((t3 - t0) * 1e3)
++            continue
++        ep = run_perception_epoch(wrist=wv, side=sv, config=cfg, policy=args.policy, dwell=dwell, epoch_id=k + 1,
++                                  third=tv)
++        t2 = time.perf_counter()
++        tracks = tracker.update(ep.poses, ep.pose_sources, ep.stamp_ns, now_s, side_fresh_global=True,
++                                pose_side_visible=ep.pose_side_visible, free_space=ep.free_space)
++        t3 = time.perf_counter()
++        if k == args.warmup - 1:
++            t_wall0 = time.perf_counter()
++        if k < args.warmup:
++            continue
++        calib_ms.append((t1 - t0) * 1e3)
++        policy_ms.append((t2 - t1) * 1e3)
++        track_ms.append((t3 - t2) * 1e3)
++        tick_ms.append((t3 - t0) * 1e3)
++        for kk, v in ep.stage_timings_ms.items():
++            stages.setdefault(kk, []).append(float(v))
++        if k < args.warmup + args.frames:
++            results.append((ep, list(tracks)))
++    wall_s = time.perf_counter() - t_wall0
++    if shm is not None:
++        # warm-up epochs were finished and dropped above; keep the first --frames results for the digest
++        for (k_ep, ep, wms, trk) in pending:
++            if k_ep > args.warmup and k_ep <= args.warmup + args.frames:
++                results.append((ep, trk))
++            if k_ep > args.warmup:
++                policy_ms.append(wms)
++                for kk, v in ep.stage_timings_ms.items():
++                    stages.setdefault(kk, []).append(float(v))
++        shm.close()
++    if prof is not None:
++        prof.disable()
++        import pstats
++        pstats.Stats(prof).sort_stats("tottime").print_stats(30)
++
++    digest, rows = pose_digest(results)
++    summary = {
++        "scene": args.scene, "frames": args.frames, "repeat": args.repeat, "res": f"{args.width}x{args.height}",
++        "third": not args.no_third, "calib_check": args.calib_check, "calib_mode": args.calib_mode, "policy": args.policy,
++        "env": {k: v for k, v in os.environ.items() if k.startswith("WP3_")},
++        "shm_tick": bool(args.shm_tick),
++        "throughput_fps": round(args.frames * args.repeat / max(wall_s, 1e-9), 2),
++        "tick_ms": {"p50": pct(tick_ms, 50), "p95": pct(tick_ms, 95), "max": pct(tick_ms, 100)},
++        "policy_ms": {"p50": pct(policy_ms, 50), "p95": pct(policy_ms, 95)},
++        "calib_ms": {"p50": pct(calib_ms, 50), "p95": pct(calib_ms, 95), "max": pct(calib_ms, 100)},
++        "tracker_ms": {"p50": pct(track_ms, 50)},
++        "stages_p50_ms": {k: pct(v, 50) for k, v in sorted(stages.items())},
++        "n_poses_last": len(results[-1][0].poses) if results else 0,
++        "status_last": results[-1][0].status if results else None,
++        "digest": digest,
++    }
++    print(json.dumps(summary, indent=1))
++    if args.out:
++        Path(args.out).write_text(json.dumps({**summary, "rows": rows}, indent=1))
++    if args.compare:
++        base = json.loads(Path(args.compare).read_text())
++        same = base["digest"] == digest
++        print(f"[compare] digest {'IDENTICAL' if same else 'DIFFERENT'} ({base['digest']} vs {digest}); "
++              f"tick p50 {base['tick_ms']['p50']} -> {summary['tick_ms']['p50']} ms, "
++              f"p95 {base['tick_ms']['p95']} -> {summary['tick_ms']['p95']} ms")
++        if not same:
++            for i, (a, b) in enumerate(zip(base["rows"], rows)):
++                if a != b:
++                    print(f"[compare] first difference at frame {i}:\n  base {a}\n  new  {b}")
++                    break
++            return 2
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/versions/v3/cpp/build_cpp_core.sh b/versions/v3/cpp/build_cpp_core.sh
+index 0cf1786..7361904 100755
+--- a/versions/v3/cpp/build_cpp_core.sh
++++ b/versions/v3/cpp/build_cpp_core.sh
+@@ -7,6 +7,19 @@ OUT_SO="$V3_DIR/wp3_live/_wp3_cpp_core$(python3-config --extension-suffix)"
+ PY_INC="$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+ PB_INC="$(python3 -c 'import pybind11; print(pybind11.get_include())' 2>/dev/null || echo /usr/include)"
+ 
+-echo "[wp3_cpp_core] compiling $SCRIPT_DIR/wp3_cpp_core.cpp -> $OUT_SO"
+-g++ -O3 -std=c++17 -fPIC -shared -Wall -Wextra     -I"$PY_INC" -I"$PB_INC"     "$SCRIPT_DIR/wp3_cpp_core.cpp"     -o "$OUT_SO"
++# -ffp-contract=off: no FMA contraction, so every kernel stays bit-exact with the NumPy reference.
++# WP3_CPP_MARCH=native (opt-in) lets GCC use AVX2 for the cloud kernels; the default build is portable x86-64.
++MARCH_FLAGS=""
++if [[ -n "${WP3_CPP_MARCH:-}" ]]; then MARCH_FLAGS="-march=${WP3_CPP_MARCH}"; fi
++# Hardware FMA for the explicit std::fma calls that reproduce the BLAS kernel's rounding (no auto-contraction:
++# -ffp-contract=off still applies). Without FMA hardware std::fma falls back to the exact but slower libm routine.
++if grep -qw fma /proc/cpuinfo 2>/dev/null; then MARCH_FLAGS="$MARCH_FLAGS -mfma"; fi
++# SSE4.1 turns floor/nearbyint into single instructions instead of libm calls; AVX2 widens the vector loops.
++# IEEE results are identical either way (no fast-math, no contraction).
++if grep -qw sse4_1 /proc/cpuinfo 2>/dev/null; then MARCH_FLAGS="$MARCH_FLAGS -msse4.1"; fi
++if grep -qw avx2 /proc/cpuinfo 2>/dev/null; then MARCH_FLAGS="$MARCH_FLAGS -mavx2"; fi
++SRCS=("$SCRIPT_DIR/wp3_cpp_core.cpp" "$SCRIPT_DIR/wp3_policy_kernels.cpp" "$SCRIPT_DIR/wp3_cloud_kernels.cpp")
++echo "[wp3_cpp_core] compiling ${SRCS[*]} -> $OUT_SO"
++g++ -O3 -std=c++17 -fPIC -shared -Wall -Wextra -ffp-contract=off -pthread $MARCH_FLAGS \
++    -I"$PY_INC" -I"$PB_INC" "${SRCS[@]}" -o "$OUT_SO"
+ echo "[wp3_cpp_core] built OK: $(ls -lh "$OUT_SO")"
+diff --git a/versions/v3/cpp/wp3_cloud_kernels.cpp b/versions/v3/cpp/wp3_cloud_kernels.cpp
+new file mode 100644
+index 0000000..407e6ed
+--- /dev/null
++++ b/versions/v3/cpp/wp3_cloud_kernels.cpp
+@@ -0,0 +1,606 @@
++// WP3 multi-core C++ cloud stitcher (Lever 4, 11 Dec 2026). Part of the _wp3_cpp_core pybind11 module.
++//
++// Replaces MultiViewEnvironmentStitcher's NumPy CPU path (extract views -> robot capsule mask -> workspace/context
++// split -> voxel fusion -> point budget) and encode_wp3c_binary's record packing with one GIL-free call that uses
++// a few worker threads. Target: ~120k output points at 60 Hz on the lab Ryzen 5 5600.
++//
++// Same algorithm and the same float32/float64 operation order as the NumPy code, with two documented exceptions
++// (the NumPy path uses BLAS for p @ R.T and ap @ ab, which may use FMA): those 3-term dot products are evaluated
++// left to right here, so a coordinate can differ by 1 ulp and a point lying exactly on a voxel boundary can land
++// in the neighbouring voxel. tests/test_cpp_cloud_parity.py bounds both. The display cloud is not used for poses.
++//
++// Determinism: voxel sums are accumulated in input-point order (like np.bincount) by partitioning voxels across
++// threads by key hash (each thread scans all points in order and owns its keys), and the output is sorted by
++// voxel key (like np.unique), so the result does not depend on the thread count.
++
++#include <pybind11/numpy.h>
++#include <pybind11/pybind11.h>
++#include <pybind11/stl.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <limits>
++#include <stdexcept>
++#include <thread>
++#include <tuple>
++#include <vector>
++
++namespace py = pybind11;
++
++namespace wp3ck {
++
++template <typename F>
++void parallel_for(int n_tasks, int n_threads, F&& fn) {
++  n_threads = std::max(1, std::min(n_threads, n_tasks));
++  if (n_threads == 1) {
++    for (int t = 0; t < n_tasks; ++t) fn(t);
++    return;
++  }
++  std::atomic<int> next{0};
++  std::vector<std::thread> pool;
++  pool.reserve(n_threads - 1);
++  auto worker = [&]() {
++    for (int t = next.fetch_add(1); t < n_tasks; t = next.fetch_add(1)) fn(t);
++  };
++  for (int i = 0; i < n_threads - 1; ++i) pool.emplace_back(worker);
++  worker();
++  for (auto& th : pool) th.join();
++}
++
++// 3-term dot product evaluated in the same order as the machine's BLAS kernel (probed in Python, see
++// wp3_live/cpp_policy.py:blas_dot3_codes) so p @ R.T and ap @ ab match NumPy bit for bit.
++// code 0: (x0*y0 + x1*y1) + x2*y2. code 1 + 2*perm + v: perm = (i, j, k) from kPerm;
++// v = 0: fma(xk, yk, fma(xj, yj, xi*yi)); v = 1: fma(xk, yk, xi*yi + xj*yj).
++constexpr int kPerm[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
++inline float dot3(const float* x, const float* y, int code) {
++  if (code <= 0) return (x[0] * y[0] + x[1] * y[1]) + x[2] * y[2];
++  const int pi = (code - 1) >> 1, v = (code - 1) & 1;
++  const int i = kPerm[pi][0], j = kPerm[pi][1], k = kPerm[pi][2];
++  if (v == 0) return std::fma(x[k], y[k], std::fma(x[j], y[j], x[i] * y[i]));
++  return std::fma(x[k], y[k], x[i] * y[i] + x[j] * y[j]);
++}
++
++struct Pts {   // structure of arrays
++  std::vector<float> x, y, z, nx, ny, nz, w;
++  std::vector<uint8_t> r, g, b;
++  void clear() { x.clear(); y.clear(); z.clear(); nx.clear(); ny.clear(); nz.clear(); w.clear(); r.clear(); g.clear(); b.clear(); }
++  size_t size() const { return x.size(); }
++  void push(float px, float py, float pz, uint8_t cr, uint8_t cg, uint8_t cb, float n0, float n1, float n2, float wc) {
++    x.push_back(px); y.push_back(py); z.push_back(pz); r.push_back(cr); g.push_back(cg); b.push_back(cb);
++    nx.push_back(n0); ny.push_back(n1); nz.push_back(n2); w.push_back(wc);
++  }
++};
++
++struct View {
++  const uint16_t* depth = nullptr;
++  const float* depth_f = nullptr;     // float32 metres instead of uint16
++  const uint8_t* rgb = nullptr;
++  const float* rays = nullptr;
++  int H = 0, W = 0;
++  float scale = 0.001f;
++  float R[9], t[3];
++};
++
++struct Capsule { float a[3], ab[3]; float ab_len2; float r2; bool point; float lo[3], hi[3]; };
++
++// One band of subsampled rows [r0, r1) of a view (MultiViewEnvironmentStitcher._extract_view). Rows i-1, i, i+1
++// of depth and camera-frame points are kept in rolling buffers, so each pixel's point is computed once (the same
++// float32 ray * depth products as NumPy's pts_cam = r_sub * d_m[:, :, None]).
++void extract_band(const View& v, int s, int r0, int r1, const float bmin[3], const float bmax[3], int gemm_code,
++                  Pts& out) {
++  const int h = (v.H + s - 1) / s, w = (v.W + s - 1) / s;
++  if (h < 3 || w < 3) return;    // NumPy: no inner pixels -> the edge mask is all False
++  const int i0 = std::max(1, r0), i1 = std::min(h - 1, r1);
++  if (i0 >= i1) return;
++  std::vector<float> Dbuf(3 * static_cast<size_t>(w)), Pbuf(9 * static_cast<size_t>(w));
++  float* D[3] = {Dbuf.data(), Dbuf.data() + w, Dbuf.data() + 2 * w};
++  float* Pr[3] = {Pbuf.data(), Pbuf.data() + 3 * w, Pbuf.data() + 6 * w};
++  auto load = [&](int i, float* Dr, float* Pp) {
++    const size_t base = static_cast<size_t>(i) * s * v.W;
++    for (int j = 0; j < w; ++j) {
++      const size_t pix = base + static_cast<size_t>(j) * s;
++      const float d = v.depth_f ? v.depth_f[pix] : static_cast<float>(v.depth[pix]) * v.scale;
++      Dr[j] = d;
++      const float* ray = v.rays + pix * 3;
++      Pp[3 * j] = ray[0] * d; Pp[3 * j + 1] = ray[1] * d; Pp[3 * j + 2] = ray[2] * d;
++    }
++  };
++  load(i0 - 1, D[0], Pr[0]);
++  load(i0, D[1], Pr[1]);
++  const size_t cap = static_cast<size_t>(i1 - i0) * static_cast<size_t>(w);
++  out.x.resize(cap); out.y.resize(cap); out.z.resize(cap); out.nx.resize(cap); out.ny.resize(cap); out.nz.resize(cap);
++  out.w.resize(cap); out.r.resize(cap); out.g.resize(cap); out.b.resize(cap);
++  size_t n = 0;
++  const float jump = 0.018f;
++  const float* R = v.R;
++  for (int i = i0; i < i1; ++i) {
++    load(i + 1, D[2], Pr[2]);
++    const float* Du = D[0]; const float* Dc = D[1]; const float* Dd = D[2];
++    const float* Pu = Pr[0]; const float* Pc = Pr[1]; const float* Pd = Pr[2];
++    const uint8_t* crow = v.rgb + static_cast<size_t>(i) * s * v.W * 3;
++    for (int j = 1; j < w - 1; ++j) {
++      const float c = Dc[j];
++      if (!(c > 0.14f && c < 1.85f && std::isfinite(c))) continue;
++      float md = std::fabs(c - Du[j]);
++      md = std::max(md, std::fabs(c - Dd[j]));
++      md = std::max(md, std::fabs(c - Dc[j - 1]));
++      md = std::max(md, std::fabs(c - Dc[j + 1]));
++      if (!(md < jump)) continue;
++      const float* pc = Pc + 3 * j;
++      const float dx0 = Pc[3 * j + 3] - Pc[3 * j - 3], dx1 = Pc[3 * j + 4] - Pc[3 * j - 2], dx2 = Pc[3 * j + 5] - Pc[3 * j - 1];
++      const float dy0 = Pd[3 * j] - Pu[3 * j], dy1 = Pd[3 * j + 1] - Pu[3 * j + 1], dy2 = Pd[3 * j + 2] - Pu[3 * j + 2];
++      float c0 = dy1 * dx2 - dy2 * dx1;
++      float c1 = dy2 * dx0 - dy0 * dx2;
++      float c2 = dy0 * dx1 - dy1 * dx0;
++      const float nrm = std::sqrt((c0 * c0 + c1 * c1) + c2 * c2) + 1e-6f;
++      c0 /= nrm; c1 /= nrm; c2 /= nrm;
++      if (c2 > 0.0f) { c0 = -c0; c1 = -c1; c2 = -c2; }
++      const float cosv = std::min(1.0f, std::max(0.0f, -c2));
++      if (!(cosv > 0.25f)) continue;
++      // p_c @ R.T + t, n_c @ R.T (float32 matmul in the BLAS kernel's order)
++      const float qx = dot3(pc, R, gemm_code) + v.t[0];
++      const float qy = dot3(pc, R + 3, gemm_code) + v.t[1];
++      const float qz = dot3(pc, R + 6, gemm_code) + v.t[2];
++      if (!(qx >= bmin[0] && qx <= bmax[0] && qy >= bmin[1] && qy <= bmax[1] && qz >= bmin[2] && qz <= bmax[2])) continue;
++      const float cn[3] = {c0, c1, c2};
++      out.x[n] = qx; out.y[n] = qy; out.z[n] = qz;
++      out.nx[n] = dot3(cn, R, gemm_code); out.ny[n] = dot3(cn, R + 3, gemm_code); out.nz[n] = dot3(cn, R + 6, gemm_code);
++      out.w[n] = cosv * std::sqrt(cosv);
++      const uint8_t* col = crow + static_cast<size_t>(j) * s * 3;
++      out.r[n] = col[0]; out.g[n] = col[1]; out.b[n] = col[2];
++      ++n;
++    }
++    std::swap(D[0], D[1]); std::swap(D[1], D[2]);
++    std::swap(Pr[0], Pr[1]); std::swap(Pr[1], Pr[2]);
++  }
++  out.x.resize(n); out.y.resize(n); out.z.resize(n); out.nx.resize(n); out.ny.resize(n); out.nz.resize(n);
++  out.w.resize(n); out.r.resize(n); out.g.resize(n); out.b.resize(n);
++}
++
++inline uint64_t mix64(uint64_t k) {
++  k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
++  return k;
++}
++
++struct Fused {
++  std::vector<float> x, y, z, nx, ny, nz, cf;
++  std::vector<uint8_t> r, g, b;
++  size_t size() const { return x.size(); }
++};
++
++// MultiViewEnvironmentStitcher._voxel_fuse_tier (NumPy branch) over the points idx[] of src.
++// Voxels are split across P threads by key hash. Each thread walks its own points in input order (so every
++// voxel's float64 sums follow np.bincount's order), then the per-thread key lists are sorted and merged
++// (np.unique's order). The result is independent of P.
++void voxel_fuse(const Pts& src, const std::vector<uint32_t>& idx, float voxel_m, const float bmin[3], bool split_normals,
++                int n_threads, Fused& out) {
++  const size_t n = idx.size();
++  out = Fused();
++  if (n == 0) return;
++  const int P = std::max(1, n_threads);
++  constexpr size_t CH = 32768;
++  const int n_chunks = static_cast<int>((n + CH - 1) / CH);
++  std::vector<int64_t> keys(n);
++  std::vector<uint8_t> part(n);
++  std::vector<uint32_t> cnt(static_cast<size_t>(n_chunks) * P, 0);
++  const float vox = voxel_m;
++  parallel_for(n_chunks, n_threads, [&](int t) {
++    const size_t k0 = static_cast<size_t>(t) * CH, k1 = std::min(n, k0 + CH);
++    uint32_t* c = cnt.data() + static_cast<size_t>(t) * P;
++    int64_t last_key = std::numeric_limits<int64_t>::min();
++    uint8_t last_part = 0;
++    for (size_t k = k0; k < k1; ++k) {
++      const uint32_t i = idx[k];
++      const int64_t q0 = static_cast<int64_t>(std::floor((src.x[i] - bmin[0]) / vox));
++      const int64_t q1 = static_cast<int64_t>(std::floor((src.y[i] - bmin[1]) / vox));
++      const int64_t q2 = static_cast<int64_t>(std::floor((src.z[i] - bmin[2]) / vox));
++      int64_t key = q0 * 1048576 + q1 * 1024 + q2;
++      if (split_normals) {
++        const float a0 = std::fabs(src.nx[i]), a1 = std::fabs(src.ny[i]), a2 = std::fabs(src.nz[i]);
++        int axis = 0; float best = a0;          // argmax: first maximum
++        if (a1 > best) { axis = 1; best = a1; }
++        if (a2 > best) { axis = 2; }
++        const float comp = axis == 0 ? src.nx[i] : (axis == 1 ? src.ny[i] : src.nz[i]);
++        key = key * 6 + axis * 2 + (comp < 0.0f ? 1 : 0);
++      }
++      keys[k] = key;
++      if (key != last_key) { last_key = key; last_part = static_cast<uint8_t>(mix64(static_cast<uint64_t>(key)) % P); }
++      part[k] = last_part;
++      ++c[last_part];
++    }
++  });
++  // per-partition ordered point lists (prefix sums over chunks keep the input order)
++  std::vector<std::vector<uint32_t>> plist(P);
++  std::vector<size_t> off(static_cast<size_t>(n_chunks) * P);
++  for (int p = 0; p < P; ++p) {
++    size_t acc = 0;
++    for (int t = 0; t < n_chunks; ++t) { off[static_cast<size_t>(t) * P + p] = acc; acc += cnt[static_cast<size_t>(t) * P + p]; }
++    plist[p].resize(acc);
++  }
++  parallel_for(n_chunks, n_threads, [&](int t) {
++    const size_t k0 = static_cast<size_t>(t) * CH, k1 = std::min(n, k0 + CH);
++    std::vector<size_t> o(off.begin() + static_cast<size_t>(t) * P, off.begin() + static_cast<size_t>(t + 1) * P);
++    for (size_t k = k0; k < k1; ++k) plist[part[k]][o[part[k]]++] = static_cast<uint32_t>(k);
++  });
++
++  struct Acc { double ws, px, py, pz, cr, cg, cb, nx, ny, nz; };
++  struct KS { int64_t key; uint32_t slot; };
++  std::vector<std::vector<Acc>> accs(P);
++  std::vector<std::vector<KS>> kss(P);
++  parallel_for(P, P, [&](int p) {
++    const auto& L = plist[p];
++    size_t cap = 1024;
++    while (cap < 2 * L.size() + 16) cap <<= 1;     // <= 50% load even if every point is its own voxel
++    std::vector<int64_t> tkey(cap);
++    std::vector<int32_t> tslot(cap, -1);
++    auto& acc = accs[p];
++    auto& ks = kss[p];
++    acc.reserve(L.size() / 2 + 16);
++    ks.reserve(L.size() / 2 + 16);
++    int64_t last_key = std::numeric_limits<int64_t>::min();
++    int32_t last_slot = -1;
++    for (uint32_t k : L) {
++      const int64_t key = keys[k];
++      int32_t slot;
++      if (key == last_key) {
++        slot = last_slot;                      // neighbouring pixels usually share a voxel
++      } else {
++        size_t pos = static_cast<size_t>(mix64(static_cast<uint64_t>(key)) >> 7) & (cap - 1);
++        while (tslot[pos] >= 0 && tkey[pos] != key) pos = (pos + 1) & (cap - 1);
++        if (tslot[pos] < 0) {
++          tkey[pos] = key;
++          tslot[pos] = static_cast<int32_t>(acc.size());
++          acc.push_back(Acc{0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
++          ks.push_back(KS{key, static_cast<uint32_t>(acc.size() - 1)});
++        }
++        slot = tslot[pos];
++        last_key = key; last_slot = slot;
++      }
++      Acc& a = acc[slot];
++      const uint32_t i = idx[k];
++      const float w = std::max(src.w[i], 0.05f);
++      // np.bincount(inv, weights=float32 product): float32 product, float64 running sum in input order
++      a.ws += static_cast<double>(w);
++      a.px += static_cast<double>(src.x[i] * w);
++      a.py += static_cast<double>(src.y[i] * w);
++      a.pz += static_cast<double>(src.z[i] * w);
++      a.cr += static_cast<double>(static_cast<float>(src.r[i]) * w);
++      a.cg += static_cast<double>(static_cast<float>(src.g[i]) * w);
++      a.cb += static_cast<double>(static_cast<float>(src.b[i]) * w);
++      a.nx += static_cast<double>(src.nx[i] * w);
++      a.ny += static_cast<double>(src.ny[i] * w);
++      a.nz += static_cast<double>(src.nz[i] * w);
++    }
++    std::sort(ks.begin(), ks.end(), [](const KS& l, const KS& r) { return l.key < r.key; });
++  });
++
++  // k-way merge of the sorted partitions (np.unique order)
++  size_t m = 0;
++  for (auto& k : kss) m += k.size();
++  std::vector<const Acc*> order(m);
++  {
++    std::vector<size_t> head(P, 0);
++    for (size_t q = 0; q < m; ++q) {
++      int bp = -1;
++      for (int p = 0; p < P; ++p)
++        if (head[p] < kss[p].size() && (bp < 0 || kss[p][head[p]].key < kss[bp][head[bp]].key)) bp = p;
++      order[q] = &accs[bp][kss[bp][head[bp]++].slot];
++    }
++  }
++  out.x.resize(m); out.y.resize(m); out.z.resize(m); out.nx.resize(m); out.ny.resize(m); out.nz.resize(m);
++  out.cf.resize(m); out.r.resize(m); out.g.resize(m); out.b.resize(m);
++  parallel_for(static_cast<int>((m + 16383) / 16384), n_threads, [&](int t) {
++    const size_t q0 = static_cast<size_t>(t) * 16384, q1 = std::min(m, q0 + 16384);
++    for (size_t q = q0; q < q1; ++q) {
++      const Acc& a = *order[q];
++      const float wsum = static_cast<float>(a.ws);
++      const float inv_w = 1.0f / std::max(wsum, 1e-6f);
++      out.x[q] = static_cast<float>(a.px) * inv_w;
++      out.y[q] = static_cast<float>(a.py) * inv_w;
++      out.z[q] = static_cast<float>(a.pz) * inv_w;
++      auto u8 = [&](double sum) {
++        double v = sum * static_cast<double>(inv_w);
++        v = std::min(255.0, std::max(0.0, v));
++        return static_cast<uint8_t>(v);
++      };
++      out.r[q] = u8(a.cr); out.g[q] = u8(a.cg); out.b[q] = u8(a.cb);
++      const float n0 = static_cast<float>(a.nx), n1 = static_cast<float>(a.ny), n2 = static_cast<float>(a.nz);
++      const float nn = std::max(std::sqrt((n0 * n0 + n1 * n1) + n2 * n2), 1e-6f);
++      out.nx[q] = n0 / nn; out.ny[q] = n1 / nn; out.nz[q] = n2 / nn;
++      out.cf[q] = std::min(1.0f, std::max(0.1f, wsum * 0.5f));
++    }
++  });
++}
++
++// _sample_points: indices = arange(limit) * n // limit
++std::vector<uint32_t> sample_indices(size_t n, long long limit) {
++  std::vector<uint32_t> idx;
++  if (limit < 0 || static_cast<size_t>(limit) >= n) {
++    idx.resize(n);
++    for (size_t k = 0; k < n; ++k) idx[k] = static_cast<uint32_t>(k);
++    return idx;
++  }
++  idx.resize(static_cast<size_t>(limit));
++  for (long long k = 0; k < limit; ++k) idx[k] = static_cast<uint32_t>((static_cast<unsigned long long>(k) * n) / limit);
++  return idx;
++}
++
++View parse_view(const py::dict& d, std::vector<py::object>& keep) {
++  View v;
++  py::array depth = py::array::ensure(d["depth_raw"], py::array::c_style);
++  py::array rgb = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(d["rgb_img"]);
++  py::array rays = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(d["rays_f32"]);
++  py::array T = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(d["T_table_cam"]);
++  if (!depth || !rgb || !rays || !T) throw std::runtime_error("view arrays could not be converted");
++  if (depth.ndim() != 2 || rgb.ndim() != 3 || rgb.shape(2) != 3 || rays.ndim() != 3 || T.size() != 16)
++    throw std::runtime_error("view: depth (H,W), rgb (H,W,3), rays (H,W,3), T 4x4");
++  v.H = static_cast<int>(depth.shape(0)); v.W = static_cast<int>(depth.shape(1));
++  if (rgb.shape(0) != v.H || rgb.shape(1) != v.W || rays.shape(0) != v.H || rays.shape(1) != v.W)
++    throw std::runtime_error("view: image shapes differ");
++  if (depth.dtype().is(py::dtype::of<uint16_t>())) {
++    v.depth = static_cast<const uint16_t*>(depth.data());
++  } else {
++    py::array df = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(depth);
++    keep.push_back(df);
++    v.depth_f = static_cast<const float*>(df.data());
++  }
++  v.rgb = static_cast<const uint8_t*>(rgb.data());
++  v.rays = static_cast<const float*>(rays.data());
++  v.scale = static_cast<float>(d.contains("depth_scale_m") ? d["depth_scale_m"].cast<double>() : 0.001);
++  const float* Tp = static_cast<const float*>(T.data());
++  for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) v.R[r * 3 + c] = Tp[r * 4 + c]; v.t[r] = Tp[r * 4 + 3]; }
++  keep.push_back(depth); keep.push_back(rgb); keep.push_back(rays); keep.push_back(T);
++  return v;
++}
++
++py::array_t<float> to_xyz(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& c,
++                          const std::vector<uint32_t>& sel) {
++  py::array_t<float> o({static_cast<py::ssize_t>(sel.size()), static_cast<py::ssize_t>(3)});
++  float* p = o.mutable_data();
++  for (size_t k = 0; k < sel.size(); ++k) { p[3 * k] = a[sel[k]]; p[3 * k + 1] = b[sel[k]]; p[3 * k + 2] = c[sel[k]]; }
++  return o;
++}
++
++// views: list of (role, dict) in stitch order. capsules: list of (a f32[3], b f32[3], ab_len2 float, r float).
++// Returns (pts, rgb, nrm, conf, workspace_count, per_view_counts dict, masked_count).
++py::tuple stitch_cloud(py::list views, py::list capsules, std::tuple<float, float, float> bounds_min,
++                       std::tuple<float, float, float> bounds_max, std::tuple<float, float, float> roi_min,
++                       std::tuple<float, float, float> roi_max, int stride, double voxel_roi_m, double voxel_env_m,
++                       bool include_background, bool split_normals, long long ws_limit, long long bg_limit,
++                       int n_threads, int gemm_code, int gemv_code) {
++  std::vector<py::object> keep_alive;
++  std::vector<std::string> roles;
++  std::vector<View> vs;
++  for (auto item : views) {
++    auto tup = item.cast<py::tuple>();
++    roles.push_back(tup[0].cast<std::string>());
++    vs.push_back(parse_view(tup[1].cast<py::dict>(), keep_alive));
++  }
++  std::vector<Capsule> caps;
++  for (auto item : capsules) {
++    auto tup = item.cast<py::tuple>();
++    auto a = tup[0].cast<std::vector<float>>();
++    auto b = tup[1].cast<std::vector<float>>();
++    Capsule c;
++    for (int k = 0; k < 3; ++k) { c.a[k] = a[k]; c.ab[k] = b[k] - a[k]; }
++    c.ab_len2 = static_cast<float>(tup[2].cast<double>());
++    const double r = tup[3].cast<double>();
++    c.r2 = static_cast<float>(r * r);
++    c.point = tup[2].cast<double>() < 1e-12;
++    // Conservative box: a point outside the segment's AABB grown by r + 0.1 mm is farther than r from the
++    // segment by >= 0.1 mm, far above float32 rounding, so it always passes d2 > r2 (skipping it changes nothing).
++    const float grow = static_cast<float>(r) + 1e-4f + 1e-3f * static_cast<float>(r);
++    for (int k = 0; k < 3; ++k) { c.lo[k] = std::min(a[k], b[k]) - grow; c.hi[k] = std::max(a[k], b[k]) + grow; }
++    caps.push_back(c);
++  }
++  float bmin[3] = {std::get<0>(bounds_min), std::get<1>(bounds_min), std::get<2>(bounds_min)};
++  float bmax[3] = {std::get<0>(bounds_max), std::get<1>(bounds_max), std::get<2>(bounds_max)};
++  const float rmin[3] = {std::get<0>(roi_min), std::get<1>(roi_min), std::get<2>(roi_min)};
++  const float rmax[3] = {std::get<0>(roi_max), std::get<1>(roi_max), std::get<2>(roi_max)};
++  float ebmin[3], ebmax[3];   // extraction bounds (workspace_only when no background)
++  for (int k = 0; k < 3; ++k) {
++    ebmin[k] = include_background ? bmin[k] : std::max(bmin[k], rmin[k]);
++    ebmax[k] = include_background ? bmax[k] : std::min(bmax[k], rmax[k]);
++  }
++  stride = std::max(1, stride);
++  n_threads = std::max(1, n_threads);
++
++  Pts all;
++  double t_ms[5] = {0, 0, 0, 0, 0};
++  auto clk = [] { return std::chrono::steady_clock::now(); };
++  auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++  std::vector<size_t> view_counts(vs.size(), 0);
++  Fused ws_f, bg_f;
++  size_t masked = 0;
++  std::vector<uint32_t> ws_sel, bg_sel;
++  {
++    py::gil_scoped_release release;
++    // A: extraction, (view, row band) tasks, concatenated in view/row order
++    const int band = 24;
++    struct Task { int v, r0, r1; };
++    std::vector<Task> tasks;
++    for (int vi = 0; vi < static_cast<int>(vs.size()); ++vi) {
++      const int h = (vs[vi].H + stride - 1) / stride;
++      for (int r0 = 0; r0 < h; r0 += band) tasks.push_back(Task{vi, r0, std::min(h, r0 + band)});
++    }
++    auto c0 = clk();
++    std::vector<Pts> outs(tasks.size());
++    parallel_for(static_cast<int>(tasks.size()), n_threads, [&](int t) {
++      extract_band(vs[tasks[t].v], stride, tasks[t].r0, tasks[t].r1, ebmin, ebmax, gemm_code, outs[t]);
++    });
++    size_t total = 0;
++    std::vector<size_t> toff(tasks.size());
++    for (size_t t = 0; t < tasks.size(); ++t) {
++      toff[t] = total;
++      view_counts[tasks[t].v] += outs[t].size();
++      total += outs[t].size();
++    }
++    all.x.resize(total); all.y.resize(total); all.z.resize(total); all.nx.resize(total); all.ny.resize(total);
++    all.nz.resize(total); all.w.resize(total); all.r.resize(total); all.g.resize(total); all.b.resize(total);
++    parallel_for(static_cast<int>(tasks.size()), n_threads, [&](int t) {
++      const Pts& o = outs[t];
++      const size_t d = toff[t];
++      std::copy(o.x.begin(), o.x.end(), all.x.begin() + d); std::copy(o.y.begin(), o.y.end(), all.y.begin() + d);
++      std::copy(o.z.begin(), o.z.end(), all.z.begin() + d); std::copy(o.nx.begin(), o.nx.end(), all.nx.begin() + d);
++      std::copy(o.ny.begin(), o.ny.end(), all.ny.begin() + d); std::copy(o.nz.begin(), o.nz.end(), all.nz.begin() + d);
++      std::copy(o.w.begin(), o.w.end(), all.w.begin() + d); std::copy(o.r.begin(), o.r.end(), all.r.begin() + d);
++      std::copy(o.g.begin(), o.g.end(), all.g.begin() + d); std::copy(o.b.begin(), o.b.end(), all.b.begin() + d);
++    });
++    auto c1 = clk();
++    t_ms[0] = ms(c0, c1);
++
++    // B: capsule mask + workspace/context split
++    std::vector<uint8_t> cls(total);   // 0 = masked, 1 = workspace, 2 = context
++    parallel_for(static_cast<int>((total + 32767) / 32768), n_threads, [&](int t) {
++      const size_t k0 = static_cast<size_t>(t) * 32768, k1 = std::min(total, k0 + 32768);
++      for (size_t k = k0; k < k1; ++k) {
++        const float px = all.x[k], py = all.y[k], pz = all.z[k];
++        bool keep = true;
++        for (const Capsule& c : caps) {
++          if (px < c.lo[0] || px > c.hi[0] || py < c.lo[1] || py > c.hi[1] || pz < c.lo[2] || pz > c.hi[2]) continue;
++          float d2;
++          if (c.point) {
++            const float e0 = px - c.a[0], e1 = py - c.a[1], e2 = pz - c.a[2];
++            d2 = e0 * e0 + e1 * e1 + e2 * e2;
++          } else {
++            const float ap[3] = {px - c.a[0], py - c.a[1], pz - c.a[2]};
++            float tt = dot3(ap, c.ab, gemv_code) / c.ab_len2;      // (ap @ ab) / ab_len2
++            tt = std::min(1.0f, std::max(0.0f, tt));
++            const float e0 = px - (c.a[0] + tt * c.ab[0]);
++            const float e1 = py - (c.a[1] + tt * c.ab[1]);
++            const float e2 = pz - (c.a[2] + tt * c.ab[2]);
++            d2 = e0 * e0 + e1 * e1 + e2 * e2;
++          }
++          if (!(d2 > c.r2)) { keep = false; break; }
++        }
++        if (!keep) { cls[k] = 0; continue; }
++        const bool in_roi = !include_background || (px >= rmin[0] && px <= rmax[0] && py >= rmin[1] && py <= rmax[1] &&
++                                                     pz >= rmin[2] && pz <= rmax[2]);
++        cls[k] = in_roi ? 1 : 2;
++      }
++    });
++    std::vector<uint32_t> ws_idx, bg_idx;
++    ws_idx.reserve(total);
++    for (size_t k = 0; k < total; ++k) {
++      if (cls[k] == 0) ++masked;
++      else if (cls[k] == 1) ws_idx.push_back(static_cast<uint32_t>(k));
++      else bg_idx.push_back(static_cast<uint32_t>(k));
++    }
++    auto c2 = clk();
++    t_ms[1] = ms(c1, c2);
++    // C: voxel fusion per tier (workspace keeps the split-normal keys; context never splits)
++    voxel_fuse(all, ws_idx, static_cast<float>(voxel_roi_m), bmin, split_normals, n_threads, ws_f);
++    ws_sel = sample_indices(ws_f.size(), ws_limit);
++    auto c3 = clk();
++    t_ms[2] = ms(c2, c3);
++    if (include_background) {
++      voxel_fuse(all, bg_idx, static_cast<float>(voxel_env_m), bmin, false, n_threads, bg_f);
++      bg_sel = sample_indices(bg_f.size(), bg_limit);
++    }
++    t_ms[3] = ms(c3, clk());
++  }
++  const py::ssize_t n_out = static_cast<py::ssize_t>(ws_sel.size() + bg_sel.size());
++  py::array_t<float> pts({n_out, static_cast<py::ssize_t>(3)}), nrm({n_out, static_cast<py::ssize_t>(3)});
++  py::array_t<uint8_t> rgb({n_out, static_cast<py::ssize_t>(3)});
++  py::array_t<float> conf({n_out});
++  float* pp = pts.mutable_data();
++  float* np_ = nrm.mutable_data();
++  uint8_t* cp = rgb.mutable_data();
++  float* fp = conf.mutable_data();
++  size_t o = 0;
++  for (int tier = 0; tier < 2; ++tier) {
++    const Fused& f = tier == 0 ? ws_f : bg_f;
++    const auto& sel = tier == 0 ? ws_sel : bg_sel;
++    for (uint32_t i : sel) {
++      pp[3 * o] = f.x[i]; pp[3 * o + 1] = f.y[i]; pp[3 * o + 2] = f.z[i];
++      np_[3 * o] = f.nx[i]; np_[3 * o + 1] = f.ny[i]; np_[3 * o + 2] = f.nz[i];
++      cp[3 * o] = f.r[i]; cp[3 * o + 1] = f.g[i]; cp[3 * o + 2] = f.b[i];
++      fp[o] = f.cf[i];
++      ++o;
++    }
++  }
++  py::dict per_view;
++  for (size_t k = 0; k < roles.size(); ++k) per_view[py::str(roles[k])] = static_cast<long long>(view_counts[k]);
++  py::dict timing;
++  timing["extract_ms"] = t_ms[0];
++  timing["mask_split_ms"] = t_ms[1];
++  timing["fuse_workspace_ms"] = t_ms[2];
++  timing["fuse_context_ms"] = t_ms[3];
++  timing["input_points"] = static_cast<long long>(all.size());
++  return py::make_tuple(pts, rgb, nrm, conf, static_cast<long long>(ws_sel.size()), per_view,
++                        static_cast<long long>(masked), timing);
++}
++
++// encode_wp3c_binary record packing (no decimation: the caller keeps n <= WP3C_MAX_POINTS).
++// Returns (bmin f32[3], bmax f32[3], records uint8 (n*12)).
++py::tuple encode_wp3c_records(py::array_t<float, py::array::c_style | py::array::forcecast> pts,
++                              py::array_t<uint8_t, py::array::c_style | py::array::forcecast> rgb,
++                              py::array_t<float, py::array::c_style | py::array::forcecast> nrm,
++                              py::array_t<float, py::array::c_style | py::array::forcecast> conf, int n_threads) {
++  const py::ssize_t n = pts.ndim() == 2 ? pts.shape(0) : 0;
++  if (n == 0 || pts.shape(1) != 3 || rgb.size() != n * 3 || nrm.size() != n * 3 || conf.size() != n)
++    throw std::runtime_error("encode: need n > 0 and matching (n,3)/(n,) arrays");
++  const float* p = pts.data();
++  const uint8_t* c = rgb.data();
++  const float* nm = nrm.data();
++  const float* cf = conf.data();
++  py::array_t<float> vmin(3), vmax(3);
++  py::array_t<uint8_t> rec(n * 12);
++  float bmin[3], bmax[3], span[3];
++  uint8_t* out = rec.mutable_data();
++  {
++    py::gil_scoped_release release;
++    for (int k = 0; k < 3; ++k) { bmin[k] = p[k]; bmax[k] = p[k]; }
++    for (py::ssize_t i = 1; i < n; ++i)
++      for (int k = 0; k < 3; ++k) {
++        const float v = p[3 * i + k];
++        if (v < bmin[k]) bmin[k] = v;     // stitched points are finite (bounds-checked)
++        if (v > bmax[k]) bmax[k] = v;
++      }
++    for (int k = 0; k < 3; ++k) { bmax[k] = std::max(bmax[k], bmin[k] + 1e-3f); span[k] = bmax[k] - bmin[k]; }
++    parallel_for(static_cast<int>((n + 32767) / 32768), n_threads, [&](int t) {
++      const py::ssize_t i0 = static_cast<py::ssize_t>(t) * 32768, i1 = std::min<py::ssize_t>(n, i0 + 32768);
++      for (py::ssize_t i = i0; i < i1; ++i) {
++        uint8_t* r = out + 12 * i;
++        for (int k = 0; k < 3; ++k) {
++          float q = std::nearbyint((p[3 * i + k] - bmin[k]) / span[k] * 65535.0f);
++          q = std::min(65535.0f, std::max(0.0f, q));
++          const uint16_t u = static_cast<uint16_t>(q);
++          r[2 * k] = static_cast<uint8_t>(u & 0xFF);
++          r[2 * k + 1] = static_cast<uint8_t>(u >> 8);
++        }
++        r[6] = c[3 * i]; r[7] = c[3 * i + 1]; r[8] = c[3 * i + 2];
++        for (int k = 0; k < 2; ++k) {
++          float q = std::nearbyint(nm[3 * i + k] * 127.0f);
++          q = std::min(127.0f, std::max(-127.0f, q));
++          r[9 + k] = static_cast<uint8_t>(static_cast<int8_t>(q));
++        }
++        float q7 = std::nearbyint(cf[i] * 127.0f);
++        q7 = std::min(127.0f, std::max(0.0f, q7));
++        r[11] = static_cast<uint8_t>(static_cast<uint8_t>(q7) | (nm[3 * i + 2] < 0.0f ? 0x80 : 0));
++      }
++    });
++  }
++  std::memcpy(vmin.mutable_data(), bmin, sizeof(bmin));
++  std::memcpy(vmax.mutable_data(), bmax, sizeof(bmax));
++  return py::make_tuple(vmin, vmax, rec);
++}
++
++}  // namespace wp3ck
++
++void register_cloud_kernels(py::module_& m) {
++  m.def("stitch_cloud", &wp3ck::stitch_cloud, "Multi-core C++ MultiViewEnvironmentStitcher CPU path");
++  m.def("encode_wp3c_records", &wp3ck::encode_wp3c_records, "WP3C v2 record packing");
++  m.def("dot3_probe", [](py::array_t<float, py::array::c_style | py::array::forcecast> x,
++                         py::array_t<float, py::array::c_style | py::array::forcecast> y, int code) {
++    const py::ssize_t n = x.shape(0);
++    py::array_t<float> out(n);
++    for (py::ssize_t i = 0; i < n; ++i) out.mutable_data()[i] = wp3ck::dot3(x.data() + 3 * i, y.data(), code);
++    return out;
++  }, "dot3 of each row of x (N,3) with y (3,) using order code");
++}
+diff --git a/versions/v3/cpp/wp3_cpp_core.cpp b/versions/v3/cpp/wp3_cpp_core.cpp
+index 8e329df..6141ff6 100755
+--- a/versions/v3/cpp/wp3_cpp_core.cpp
++++ b/versions/v3/cpp/wp3_cpp_core.cpp
+@@ -426,6 +426,9 @@ py::array_t<uint8_t> rgb_roi_to_gray_cpp(
+ 
+ }  // namespace
+ 
++void register_policy_kernels(py::module_& m);   // wp3_policy_kernels.cpp (Lever 1, 11 Dec)
++void register_cloud_kernels(py::module_& m);    // wp3_cloud_kernels.cpp (Lever 4, 11 Dec)
++
+ PYBIND11_MODULE(_wp3_cpp_core, m) {
+   m.doc() = "WP3 Tier-C native C++17 perception hot kernels (exact Python parity)";
+   m.def("deproject_roi_points_cpp", &deproject_roi_points_cpp,
+@@ -438,5 +441,7 @@ PYBIND11_MODULE(_wp3_cpp_core, m) {
+         "Single-pass grouping of heightmap points into connected component buckets");
+   m.def("rgb_roi_to_gray_cpp", &rgb_roi_to_gray_cpp,
+         "Fast strided ROI RGB->Gray conversion for dwell gate");
+-  m.attr("ABI_VERSION") = 1;
++  register_policy_kernels(m);
++  register_cloud_kernels(m);
++  m.attr("ABI_VERSION") = 2;
+ }
+diff --git a/versions/v3/cpp/wp3_policy_kernels.cpp b/versions/v3/cpp/wp3_policy_kernels.cpp
+new file mode 100644
+index 0000000..97ed9a5
+--- /dev/null
++++ b/versions/v3/cpp/wp3_policy_kernels.cpp
+@@ -0,0 +1,627 @@
++// WP3 policy-step C++ kernels (Lever 1, 11 Dec 2026). Part of the _wp3_cpp_core pybind11 module.
++//
++// Every kernel reproduces the existing NumPy code bit for bit (same float32 / float64 types and operation order,
++// no FMA contraction: build with -ffp-contract=off), so poses do not change. Python selects them only when
++// WP3_CPP_POLICY=1 (see wp3_live/cpp_policy.py); tests/test_cpp_policy_parity.py compares both paths.
++//
++//   deproject_roi_points_v2   two-pass-free rewrite of deproject_roi_points_cpp (writes straight into the output)
++//   build_heightmap_v2        same for build_heightmap_cpp (no per-point push_back, no libm floor calls)
++//   depth_to_f32_roi          policies._depth_to_float32_roi (uint16 path)
++//   depth_cues_batch          proposals._evaluate_depth_cues_only for all candidate cuts of one direction
++//   bilinear_u8               fast_ops.bilinear_sample_fast (uint8 gray/RGB/BGR path) fused with np.where(inside, v, nan)
++//   stripe_peaks              proposals._count_periodic_dark_peaks after projectPoints
++//   coarse_rgb_stats_batch    proposals._coarse_rgb_cut_plausible, everything except the 3-vector norm
++//   median_f32                fast_ops.fast_median_1d
++
++#include <pybind11/numpy.h>
++#include <pybind11/pybind11.h>
++#include <pybind11/stl.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <stdexcept>
++#include <tuple>
++#include <vector>
++
++namespace py = pybind11;
++
++namespace wp3pk {
++
++constexpr float kNaNf = std::numeric_limits<float>::quiet_NaN();
++constexpr double kNaNd = std::numeric_limits<double>::quiet_NaN();
++constexpr float kNegInf = -std::numeric_limits<float>::infinity();
++
++// NaN sorts last, like np.partition / np.sort.
++inline bool nan_last_less(float a, float b) {
++  if (std::isnan(a)) return false;
++  if (std::isnan(b)) return true;
++  return a < b;
++}
++
++// fast_ops.fast_median_1d on a scratch buffer (modified in place). Returns a Python-float (double) value.
++double median_f32_inplace(float* a, size_t n) {
++  if (n == 0) return kNaNd;
++  if (n == 1) return static_cast<double>(a[0]);
++  if (n == 2) return 0.5 * (static_cast<double>(a[0]) + static_cast<double>(a[1]));
++  if (n == 3) {
++    const double x = a[0], y = a[1], z = a[2];
++    // Python: x + y + z - min(x, y, z) - max(x, y, z)  (min/max of Python floats, left-to-right)
++    double mn = x; if (y < mn) mn = y; if (z < mn) mn = z;
++    double mx = x; if (y > mx) mx = y; if (z > mx) mx = z;
++    return x + y + z - mn - mx;
++  }
++  const size_t mid = n >> 1;
++  std::nth_element(a, a + mid, a + n, nan_last_less);
++  if (n & 1) return static_cast<double>(a[mid]);
++  // element mid-1 of the partitioned array = max of the lower part
++  float lo = a[0];
++  for (size_t k = 1; k < mid; ++k) if (nan_last_less(lo, a[k])) lo = a[k];
++  return 0.5 * (static_cast<double>(lo) + static_cast<double>(a[mid]));
++}
++
++// fast_ops.fast_nanmedian_rows for one row of float32 values (both of its code paths give this value).
++float nanmedian_row_f32(const float* row, int ncols, std::vector<float>& tmp) {
++  tmp.clear();
++  for (int c = 0; c < ncols; ++c) if (std::isfinite(row[c])) tmp.push_back(row[c]);
++  const int cnt = static_cast<int>(tmp.size());
++  if (cnt == 0) return kNaNf;
++  std::sort(tmp.begin(), tmp.end());
++  const int i1 = (cnt - 1) >> 1, i2 = cnt >> 1;
++  const float s = tmp[i1] + tmp[i2];      // float32 add, then float32 * 0.5
++  return 0.5f * s;
++}
++
++// ---------------------------------------------------------------------------------------------- deprojection
++py::tuple deproject_roi_points_v2(
++    py::array_t<uint16_t, py::array::c_style | py::array::forcecast> depth_raw,
++    py::object rgb_obj,
++    py::array_t<float, py::array::c_style | py::array::forcecast> rays_f32,
++    py::array_t<float, py::array::c_style | py::array::forcecast> R_f32,
++    py::array_t<float, py::array::c_style | py::array::forcecast> t_f32,
++    int sv0, int v1, int su0, int u1, int stride,
++    double depth_scale_m, double min_depth_m, double max_depth_m,
++    std::tuple<float, float, float> roi_min, std::tuple<float, float, float> roi_max) {
++  auto d_buf = depth_raw.request();
++  auto r_buf = rays_f32.request();
++  if (d_buf.ndim != 2) throw std::runtime_error("depth_raw must be 2D");
++  const int H = static_cast<int>(d_buf.shape[0]);
++  const int W = static_cast<int>(d_buf.shape[1]);
++  if (r_buf.ndim != 3 || r_buf.shape[0] != H || r_buf.shape[1] != W || r_buf.shape[2] != 3)
++    throw std::runtime_error("rays_f32 must be (H, W, 3) matching depth_raw");
++  if (R_f32.size() != 9 || t_f32.size() != 3) throw std::runtime_error("R_f32 9 elems, t_f32 3 elems");
++
++  const bool has_rgb = !rgb_obj.is_none();
++  py::array_t<uint8_t, py::array::c_style | py::array::forcecast> rgb_arr;
++  const uint8_t* rgb_ptr = nullptr;
++  if (has_rgb) {
++    rgb_arr = rgb_obj.cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
++    auto b = rgb_arr.request();
++    if (b.ndim != 3 || b.shape[0] != H || b.shape[1] != W || b.shape[2] != 3)
++      throw std::runtime_error("rgb_img shape mismatch with depth_raw");
++    rgb_ptr = static_cast<const uint8_t*>(b.ptr);
++  }
++  const uint16_t* dp = static_cast<const uint16_t*>(d_buf.ptr);
++  const float* rays = static_cast<const float*>(r_buf.ptr);
++  const float* Rp = R_f32.data();
++  const float* tp = t_f32.data();
++  const float R00 = Rp[0], R01 = Rp[1], R02 = Rp[2], R10 = Rp[3], R11 = Rp[4], R12 = Rp[5];
++  const float R20 = Rp[6], R21 = Rp[7], R22 = Rp[8];
++  const float tx = tp[0], ty = tp[1], tz = tp[2];
++  const float lo0 = std::get<0>(roi_min), lo1 = std::get<1>(roi_min), lo2 = std::get<2>(roi_min);
++  const float hi0 = std::get<0>(roi_max), hi1 = std::get<1>(roi_max), hi2 = std::get<2>(roi_max);
++  const float scale_f = static_cast<float>(depth_scale_m);
++  const float min_d_f = static_cast<float>(min_depth_m);
++  const float max_d_f = static_cast<float>(max_depth_m);
++  const int min_u = std::max(1, static_cast<int>(std::floor(min_depth_m / depth_scale_m)));
++  const int max_u = static_cast<int>(std::ceil(max_depth_m / depth_scale_m)) + 1;
++
++  sv0 = std::max(0, sv0); su0 = std::max(0, su0); v1 = std::min(H, v1); u1 = std::min(W, u1);
++  stride = std::max(1, stride);
++  const int nv = (v1 > sv0) ? ((v1 - sv0 + stride - 1) / stride) : 0;
++  const int nu = (u1 > su0) ? ((u1 - su0 + stride - 1) / stride) : 0;
++  const py::ssize_t cap = static_cast<py::ssize_t>(nv) * nu;
++
++  // Worst-case outputs, filled in place and returned as leading slices (no intermediate vectors).
++  py::array_t<float> pts_all({cap, static_cast<py::ssize_t>(3)});
++  py::array_t<uint8_t> rgb_all({cap, static_cast<py::ssize_t>(3)});
++  float* op = pts_all.mutable_data();
++  uint8_t* oc = rgb_all.mutable_data();
++  py::ssize_t n = 0;
++  {
++    py::gil_scoped_release release;
++    for (int v = sv0; v < v1; v += stride) {
++      const size_t row = static_cast<size_t>(v) * W;
++      for (int u = su0; u < u1; u += stride) {
++        const size_t pix = row + u;
++        const int raw = dp[pix];
++        if (raw < min_u || raw > max_u) continue;
++        const float dm = static_cast<float>(raw) * scale_f;
++        if (!(dm > min_d_f && dm < max_d_f)) continue;
++        const float* ray = rays + pix * 3;
++        const float rx = ray[0], ry = ray[1], rz = ray[2];
++        const float vx = (rx * R00 + ry * R01 + rz * R02) * dm + tx;
++        if (vx < lo0 || vx > hi0) continue;
++        const float vy = (rx * R10 + ry * R11 + rz * R12) * dm + ty;
++        if (vy < lo1 || vy > hi1) continue;
++        const float vz = (rx * R20 + ry * R21 + rz * R22) * dm + tz;
++        if (vz < lo2 || vz > hi2) continue;
++        float* o = op + n * 3;
++        o[0] = vx; o[1] = vy; o[2] = vz;
++        uint8_t* c = oc + n * 3;
++        if (has_rgb) { const uint8_t* s = rgb_ptr + pix * 3; c[0] = s[0]; c[1] = s[1]; c[2] = s[2]; }
++        else { c[0] = c[1] = c[2] = 0; }
++        ++n;
++      }
++    }
++  }
++  py::slice head(0, n, 1);
++  return py::make_tuple(pts_all[head], rgb_all[head]);
++}
++
++// ---------------------------------------------------------------------------------------------- heightmap
++py::tuple build_heightmap_v2(
++    py::array_t<float, py::array::c_style | py::array::forcecast> pts_tbl,
++    py::object rgb_obj, double x0, double y0, double cell_m, int nx, int ny, double z_lo, double z_hi) {
++  auto p_buf = pts_tbl.request();
++  if (p_buf.ndim != 2 || p_buf.shape[1] != 3) throw std::runtime_error("pts_tbl must be (N, 3)");
++  const py::ssize_t n_in = p_buf.shape[0];
++  const float* pp = static_cast<const float*>(p_buf.ptr);
++  const bool has_rgb = !rgb_obj.is_none();
++  py::array_t<uint8_t, py::array::c_style | py::array::forcecast> rgb_in;
++  const uint8_t* rp = nullptr;
++  if (has_rgb) {
++    rgb_in = rgb_obj.cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
++    auto b = rgb_in.request();
++    if (b.ndim != 2 || b.shape[0] != n_in || b.shape[1] != 3) throw std::runtime_error("rgb_pts must be (N, 3)");
++    rp = static_cast<const uint8_t*>(b.ptr);
++  }
++  const py::ssize_t n_cells = static_cast<py::ssize_t>(ny) * nx;
++  py::array_t<float> h_out({ny, nx});
++  py::array_t<float> h_filled({ny, nx});
++  py::array_t<uint8_t> color_rgb({ny, nx, 3});
++  py::array_t<bool> color_valid({ny, nx});
++  py::array_t<int32_t> counts({ny, nx});
++  py::array_t<int32_t> flat_all({n_in});
++  py::array_t<float> pts_all({n_in, static_cast<py::ssize_t>(3)});
++  py::array_t<uint8_t> rgb_all({n_in, static_cast<py::ssize_t>(3)});
++  float* ho = h_out.mutable_data();
++  float* hf = h_filled.mutable_data();
++  uint8_t* crgb = color_rgb.mutable_data();
++  bool* cval = color_valid.mutable_data();
++  int32_t* cnt = counts.mutable_data();
++  int32_t* fo = flat_all.mutable_data();
++  float* po = pts_all.mutable_data();
++  uint8_t* ro = rgb_all.mutable_data();
++  py::ssize_t n = 0;
++  {
++    py::gil_scoped_release release;
++    std::fill(ho, ho + n_cells, kNegInf);
++    std::fill(cnt, cnt + n_cells, 0);
++    std::fill(cval, cval + n_cells, false);
++    std::memset(crgb, 0, static_cast<size_t>(n_cells) * 3);
++    const float x0_f = static_cast<float>(x0), y0_f = static_cast<float>(y0), cell_f = static_cast<float>(cell_m);
++    const float zlo_f = static_cast<float>(z_lo), zhi_f = static_cast<float>(z_hi);
++    const float nx_f = static_cast<float>(nx), ny_f = static_cast<float>(ny);
++    int32_t run_flat = -1;
++    float run_max = kNegInf;
++    int32_t run_cnt = 0;
++    for (py::ssize_t k = 0; k < n_in; ++k) {
++      const float px = pp[k * 3], pyv = pp[k * 3 + 1], pz = pp[k * 3 + 2];
++      // NaN/inf z, NaN/inf x/y all fail these range tests exactly as isfinite + range + floor/bounds did.
++      if (!(pz >= zlo_f && pz <= zhi_f)) continue;
++      const float qj = (px - x0_f) / cell_f;
++      if (!(qj >= 0.0f && qj < nx_f)) continue;          // floor(q) in [0, nx)  <=>  q in [0, nx)
++      const float qi = (pyv - y0_f) / cell_f;
++      if (!(qi >= 0.0f && qi < ny_f)) continue;
++      const int32_t flat = static_cast<int32_t>(qi) * nx + static_cast<int32_t>(qj);   // trunc == floor for q >= 0
++      fo[n] = flat;
++      float* o = po + n * 3; o[0] = px; o[1] = pyv; o[2] = pz;
++      uint8_t* c = ro + n * 3;
++      if (has_rgb) { c[0] = rp[k * 3]; c[1] = rp[k * 3 + 1]; c[2] = rp[k * 3 + 2]; } else { c[0] = c[1] = c[2] = 0; }
++      // Consecutive pixels usually land in the same cell: keep that cell's max/count in registers instead of a
++      // load-compare-store chain through memory (same result, no store-forwarding stall per point).
++      if (flat != run_flat) {
++        if (run_flat >= 0) { if (run_max > ho[run_flat]) ho[run_flat] = run_max; cnt[run_flat] += run_cnt; }
++        run_flat = flat; run_max = kNegInf; run_cnt = 0;
++      }
++      if (pz > run_max) run_max = pz;
++      ++run_cnt;
++      ++n;
++    }
++    if (run_flat >= 0) { if (run_max > ho[run_flat]) ho[run_flat] = run_max; cnt[run_flat] += run_cnt; }
++    if (has_rgb) {
++      for (py::ssize_t k = 0; k < n; ++k) {
++        const int32_t flat = fo[k];
++        if (po[k * 3 + 2] >= ho[flat] - 1e-5f) {
++          crgb[flat * 3] = ro[k * 3]; crgb[flat * 3 + 1] = ro[k * 3 + 1]; crgb[flat * 3 + 2] = ro[k * 3 + 2];
++          cval[flat] = true;
++        }
++      }
++    }
++    for (py::ssize_t k = 0; k < n_cells; ++k) {
++      if (cnt[k] == 0) ho[k] = kNaNf;
++      hf[k] = ho[k];
++    }
++    for (int r = 0; r < ny; ++r) {
++      for (int c = 0; c < nx; ++c) {
++        const int idx = r * nx + c;
++        if (cnt[idx] > 0) continue;
++        int card = 0;
++        float best = -10.0f;
++        if (r > 0 && cnt[idx - nx] > 0) { ++card; best = std::max(best, ho[idx - nx]); }
++        if (r + 1 < ny && cnt[idx + nx] > 0) { ++card; best = std::max(best, ho[idx + nx]); }
++        if (c > 0 && cnt[idx - 1] > 0) { ++card; best = std::max(best, ho[idx - 1]); }
++        if (c + 1 < nx && cnt[idx + 1] > 0) { ++card; best = std::max(best, ho[idx + 1]); }
++        if (card >= 3 && best > -9.0f) hf[idx] = best;
++      }
++    }
++  }
++  py::slice head(0, n, 1);
++  return py::make_tuple(h_out, h_filled, color_rgb, color_valid, counts, flat_all[head], pts_all[head], rgb_all[head]);
++}
++
++// ---------------------------------------------------------------------------------------------- depth -> float32 ROI
++py::array_t<float> depth_to_f32_roi(py::array_t<uint16_t, py::array::c_style | py::array::forcecast> depth_raw,
++                                    double depth_scale_m, int u0, int v0, int u1, int v1) {
++  auto b = depth_raw.request();
++  if (b.ndim != 2) throw std::runtime_error("depth_raw must be 2D");
++  const int H = static_cast<int>(b.shape[0]), W = static_cast<int>(b.shape[1]);
++  // numpy slice semantics for out[v0:v1, u0:u1] with 0 <= v0, u0 (bbox comes from a clipped projection)
++  u0 = std::max(0, std::min(W, u0)); u1 = std::max(u0, std::min(W, u1));
++  v0 = std::max(0, std::min(H, v0)); v1 = std::max(v0, std::min(H, v1));
++  py::array_t<float> out({H, W});
++  float* o = out.mutable_data();
++  const uint16_t* d = static_cast<const uint16_t*>(b.ptr);
++  const float s = static_cast<float>(depth_scale_m);
++  {
++    py::gil_scoped_release release;
++    const bool full = (u0 == 0 && v0 == 0 && u1 == W && v1 == H);
++    if (!full) std::memset(o, 0, sizeof(float) * static_cast<size_t>(H) * W);
++    for (int v = v0; v < v1; ++v) {
++      const uint16_t* dr = d + static_cast<size_t>(v) * W;
++      float* orow = o + static_cast<size_t>(v) * W;
++      for (int u = u0; u < u1; ++u) orow[u] = static_cast<float>(dr[u]) * s;
++    }
++  }
++  return out;
++}
++
++// ---------------------------------------------------------------------------------------------- depth cues
++py::list depth_cues_batch(py::array_t<float, py::array::c_style | py::array::forcecast> heights,
++                          py::array_t<float, py::array::c_style | py::array::forcecast> along,
++                          std::vector<double> cut_vals, double flank_inner_m, double flank_outer_m, int flank_min_pts,
++                          double depth_step_min_m, double face_step_min_m, double depth_trough_min_m) {
++  const py::ssize_t n = heights.size();
++  if (along.size() != n) throw std::runtime_error("heights/along length mismatch");
++  const float* h = heights.data();
++  const float* a = along.data();
++  // numpy compares a float32 array with a Python float in float32
++  const float neg_in = static_cast<float>(-flank_inner_m), neg_out = static_cast<float>(-flank_outer_m);
++  const float pos_in = static_cast<float>(flank_inner_m), pos_out = static_cast<float>(flank_outer_m);
++  const float seam = static_cast<float>(0.0022);
++  struct Res { double step_mm, face_mm, trough_mm; bool step_ok, trough_ok; };
++  std::vector<Res> res(cut_vals.size());
++  {
++    py::gil_scoped_release release;
++    std::vector<float> L, R, LA, RA, S;
++    L.reserve(n); R.reserve(n); LA.reserve(n); RA.reserve(n); S.reserve(n);
++    for (size_t ci = 0; ci < cut_vals.size(); ++ci) {
++      const float cv = static_cast<float>(cut_vals[ci]);
++      L.clear(); R.clear(); LA.clear(); RA.clear(); S.clear();
++      for (py::ssize_t k = 0; k < n; ++k) {
++        const float d = a[k] - cv;
++        const float hv = h[k];
++        if (d < neg_in && d >= neg_out) L.push_back(hv);
++        if (d > pos_in && d <= pos_out) R.push_back(hv);
++        if (d < 0.0f) LA.push_back(hv); else RA.push_back(hv);   // right_all = ~left_all
++        if (std::fabs(d) <= seam) S.push_back(hv);
++      }
++      Res r{0.0, 0.0, 0.0, false, false};
++      if (static_cast<int>(std::min(L.size(), R.size())) >= flank_min_pts) {
++        const double hl = median_f32_inplace(L.data(), L.size());
++        const double hr = median_f32_inplace(R.data(), R.size());
++        const double step_m = std::fabs(hl - hr);
++        r.step_mm = step_m * 1000.0;
++        if (!LA.empty() && !RA.empty()) {
++          const double fl = median_f32_inplace(LA.data(), LA.size());
++          const double fr = median_f32_inplace(RA.data(), RA.size());
++          const double face_m = std::fabs(fl - fr);
++          r.face_mm = face_m * 1000.0;
++          const bool same_sign = (hl - hr) * (fl - fr) > 0.0;
++          r.step_ok = same_sign && step_m >= depth_step_min_m && face_m >= face_step_min_m;
++        }
++        if (S.size() >= 3) {
++          const double trough_m = std::min(hl, hr) - median_f32_inplace(S.data(), S.size());
++          r.trough_mm = trough_m * 1000.0;
++          r.trough_ok = trough_m >= depth_trough_min_m;
++        }
++      }
++      res[ci] = r;
++    }
++  }
++  py::list out;
++  for (const auto& r : res) out.append(py::make_tuple(r.step_mm, r.face_mm, r.trough_mm, r.step_ok, r.trough_ok));
++  return out;
++}
++
++// ---------------------------------------------------------------------------------------------- bilinear (uint8)
++// bilinear_sample_fast's non-remap path. dx = float32 - int32 promotes to float64, so the blend is float64.
++// channel_order: 0 = image as stored, 1 = reverse the last axis (bgr view of an RGB buffer).
++void bilinear_u8_core(const uint8_t* img, int h, int w, int C, bool reverse, const float* uv, py::ssize_t n,
++                      double* out) {
++  const float wl = static_cast<float>(w - 1.001), hl = static_cast<float>(h - 1.001);
++  for (py::ssize_t k = 0; k < n; ++k) {
++    const float x = uv[2 * k], y = uv[2 * k + 1];
++    double* o = out + k * C;
++    const bool inside = (x >= 0.0f) && (x <= wl) && (y >= 0.0f) && (y <= hl);
++    if (!inside) { for (int c = 0; c < C; ++c) o[c] = kNaNd; continue; }
++    const float xi = x, yi = y;        // np.clip is a no-op inside
++    const int x0 = static_cast<int>(std::floor(xi)), y0 = static_cast<int>(std::floor(yi));
++    const double dx = static_cast<double>(xi) - static_cast<double>(x0);
++    const double dy = static_cast<double>(yi) - static_cast<double>(y0);
++    const uint8_t* p00 = img + (static_cast<size_t>(y0) * w + x0) * C;
++    const uint8_t* p10 = p00 + C;
++    const uint8_t* p01 = p00 + static_cast<size_t>(w) * C;
++    const uint8_t* p11 = p01 + C;
++    const double odx = 1.0 - dx, ody = 1.0 - dy;   // np.float32(1.0) - float64 -> float64 (exact)
++    for (int c = 0; c < C; ++c) {
++      const int cc = reverse ? (C - 1 - c) : c;
++      const double v00 = p00[cc], v10 = p10[cc], v01 = p01[cc], v11 = p11[cc];
++      o[c] = ody * (odx * v00 + dx * v10) + dy * (odx * v01 + dx * v11);
++    }
++  }
++}
++
++py::array_t<double> bilinear_u8(py::array_t<uint8_t, py::array::c_style | py::array::forcecast> img,
++                                py::array_t<float, py::array::c_style | py::array::forcecast> uv, bool reverse) {
++  auto b = img.request();
++  auto u = uv.request();
++  if (u.ndim != 2 || u.shape[1] != 2) throw std::runtime_error("uv must be (N, 2)");
++  const int h = static_cast<int>(b.shape[0]), w = static_cast<int>(b.shape[1]);
++  const int C = b.ndim == 3 ? static_cast<int>(b.shape[2]) : 1;
++  const py::ssize_t n = u.shape[0];
++  py::array_t<double> out = b.ndim == 3 ? py::array_t<double>({n, static_cast<py::ssize_t>(C)}) : py::array_t<double>({n});
++  {
++    py::gil_scoped_release release;
++    bilinear_u8_core(static_cast<const uint8_t*>(b.ptr), h, w, C, reverse, static_cast<const float*>(u.ptr), n,
++                     out.mutable_data());
++  }
++  return out;
++}
++
++// gray + bgr in one call for _sample_rgb_grids_batch (rgb buffer, bgr = channel-reversed)
++py::tuple sample_gray_bgr(py::array_t<uint8_t, py::array::c_style | py::array::forcecast> gray,
++                          py::array_t<uint8_t, py::array::c_style | py::array::forcecast> rgb,
++                          py::array_t<float, py::array::c_style | py::array::forcecast> uv) {
++  auto g = gray.request();
++  auto r = rgb.request();
++  auto u = uv.request();
++  if (g.ndim != 2 || r.ndim != 3 || r.shape[2] != 3 || u.ndim != 2 || u.shape[1] != 2)
++    throw std::runtime_error("gray (H,W), rgb (H,W,3), uv (N,2)");
++  const py::ssize_t n = u.shape[0];
++  py::array_t<double> go({n});
++  py::array_t<double> bo({n, static_cast<py::ssize_t>(3)});
++  {
++    py::gil_scoped_release release;
++    bilinear_u8_core(static_cast<const uint8_t*>(g.ptr), static_cast<int>(g.shape[0]), static_cast<int>(g.shape[1]),
++                     1, false, static_cast<const float*>(u.ptr), n, go.mutable_data());
++    bilinear_u8_core(static_cast<const uint8_t*>(r.ptr), static_cast<int>(r.shape[0]), static_cast<int>(r.shape[1]),
++                     3, true, static_cast<const float*>(u.ptr), n, bo.mutable_data());
++  }
++  return py::make_tuple(go, bo);
++}
++
++// ---------------------------------------------------------------------------------------------- stripe peaks
++int stripe_peaks(py::array_t<uint8_t, py::array::c_style | py::array::forcecast> gray,
++                 py::array_t<float, py::array::c_style | py::array::forcecast> uv, int n_along, int n_st, int half,
++                 int min_sep, double blackhat_thresh) {
++  auto g = gray.request();
++  if (g.ndim != 2) throw std::runtime_error("gray must be 2D");
++  if (uv.ndim() != 2 || uv.shape(0) != static_cast<py::ssize_t>(n_along) * n_st) throw std::runtime_error("uv size");
++  int peaks = 0;
++  {
++    py::gil_scoped_release release;
++    std::vector<double> samp(static_cast<size_t>(n_along) * n_st);
++    bilinear_u8_core(static_cast<const uint8_t*>(g.ptr), static_cast<int>(g.shape[0]), static_cast<int>(g.shape[1]),
++                     1, false, uv.data(), uv.shape(0), samp.data());
++    std::vector<float> grid(samp.size());
++    for (size_t k = 0; k < samp.size(); ++k) grid[k] = static_cast<float>(samp[k]);   // np.asarray(..., float32)
++    std::vector<char> valid_a(n_along);
++    int n_valid = 0;
++    for (int a = 0; a < n_along; ++a) {
++      int c = 0;
++      for (int s = 0; s < n_st; ++s) c += std::isfinite(samp[static_cast<size_t>(a) * n_st + s]) ? 1 : 0;
++      valid_a[a] = c >= 5;
++      n_valid += valid_a[a];
++    }
++    if (n_valid < 9) return 0;
++    std::vector<float> tmp;
++    std::vector<float> prof(n_along);
++    for (int a = 0; a < n_along; ++a) prof[a] = nanmedian_row_f32(&grid[static_cast<size_t>(a) * n_st], n_st, tmp);
++    // fast_rolling_median_1d(prof, half, min_count=4): NaN-padded windows of 2*half+1
++    std::vector<float> wing(n_along);
++    std::vector<float> win(2 * half + 1);
++    for (int k = 0; k < n_along; ++k) {
++      int m = 0;
++      for (int j = k - half; j <= k + half; ++j) win[m++] = (j >= 0 && j < n_along) ? prof[j] : kNaNf;
++      int cnt = 0;
++      for (int j = 0; j < m; ++j) cnt += std::isfinite(win[j]) ? 1 : 0;
++      wing[k] = cnt >= 4 ? nanmedian_row_f32(win.data(), m, tmp) : kNaNf;
++    }
++    const float thr = static_cast<float>(blackhat_thresh);
++    int last_k = -100;
++    for (int k = 1; k < n_along - 1; ++k) {
++      const bool lmin = valid_a[k] && (prof[k] <= prof[k - 1]) && (prof[k] <= prof[k + 1]);
++      if (!lmin || !std::isfinite(wing[k])) continue;
++      if (!((wing[k] - prof[k]) >= thr)) continue;
++      if (k - last_k >= min_sep) { ++peaks; last_k = k; }
++    }
++  }
++  return peaks;
++}
++
++// ---------------------------------------------------------------------------------------------- coarse RGB gate
++// For each cut m: gc (n_off, n_st) and bc (n_off, n_st, 3) float64 grids (NaN = outside the image).
++// Returns per cut (rows_ok, trough_c, grad_c, bl_c[3] f32, br_c[3] f32, n_valid_st, n_ge5).
++py::list coarse_rgb_stats_batch(py::array_t<double, py::array::c_style | py::array::forcecast> gc_all,
++                                py::array_t<double, py::array::c_style | py::array::forcecast> bc_all,
++                                py::array_t<int64_t, py::array::c_style | py::array::forcecast> which) {
++  auto g = gc_all.request();
++  auto b = bc_all.request();
++  if (g.ndim != 3 || b.ndim != 4 || b.shape[3] != 3 || b.shape[0] != g.shape[0] || b.shape[1] != g.shape[1] ||
++      b.shape[2] != g.shape[2])
++    throw std::runtime_error("gc_all (M, n_off, n_st), bc_all (M, n_off, n_st, 3)");
++  const int n_off = static_cast<int>(g.shape[1]), n_st = static_cast<int>(g.shape[2]);
++  if (n_off < 6) throw std::runtime_error("need >= 6 offsets");
++  const double* G = static_cast<const double*>(g.ptr);
++  const double* B = static_cast<const double*>(b.ptr);
++  struct Res { bool rows_ok; double trough, grad; float bl[3], br[3]; int n_vst, n_ge5; };
++  const py::ssize_t nw = which.size();
++  const int64_t* wi = which.data();
++  std::vector<Res> res(nw);
++  {
++    py::gil_scoped_release release;
++    std::vector<float> row(n_st), tmp, col;
++    std::vector<float> prof(n_off);
++    for (py::ssize_t q = 0; q < nw; ++q) {
++      const int64_t m = wi[q];
++      if (m < 0 || m >= g.shape[0]) throw std::runtime_error("cut index out of range");
++      const double* gm = G + static_cast<size_t>(m) * n_off * n_st;
++      const double* bm = B + static_cast<size_t>(m) * n_off * n_st * 3;
++      Res r{};
++      r.rows_ok = true;
++      for (int o = 0; o < n_off && r.rows_ok; ++o) {
++        int c = 0;
++        for (int s = 0; s < n_st; ++s) c += std::isfinite(gm[o * n_st + s]) ? 1 : 0;
++        if (c < 4) r.rows_ok = false;
++      }
++      if (!r.rows_ok) { res[q] = r; continue; }
++      for (int o = 0; o < n_off; ++o) {
++        for (int s = 0; s < n_st; ++s) row[s] = static_cast<float>(gm[o * n_st + s]);
++        prof[o] = nanmedian_row_f32(row.data(), n_st, tmp);
++      }
++      float t3[3] = {prof[0], prof[1], prof[2]};
++      const double l_c = median_f32_inplace(t3, 3);
++      float u3[3] = {prof[n_off - 3], prof[n_off - 2], prof[n_off - 1]};
++      const double r_c = median_f32_inplace(u3, 3);
++      int s_idx = 3;
++      for (int o = 4; o < 6; ++o) if (prof[o] < prof[s_idx]) s_idx = o;   // np.argmin: first minimum
++      const double s_val = static_cast<double>(prof[s_idx]);
++      r.trough = std::min(l_c, r_c) - s_val;
++      r.grad = std::max(std::fabs(l_c - s_val), std::fabs(r_c - s_val));
++      // fast_nanmedian_cols(bc[:3].reshape(-1, 3)) and bc[-3:]
++      for (int side = 0; side < 2; ++side) {
++        const int o0 = side == 0 ? 0 : n_off - 3;
++        for (int ch = 0; ch < 3; ++ch) {
++          col.clear();
++          for (int o = o0; o < o0 + 3; ++o)
++            for (int s = 0; s < n_st; ++s) col.push_back(static_cast<float>(bm[(o * n_st + s) * 3 + ch]));
++          const float med = nanmedian_row_f32(col.data(), static_cast<int>(col.size()), tmp);
++          (side == 0 ? r.bl : r.br)[ch] = med;
++        }
++      }
++      // fast_nanmedian_3rows(gc[:3]) / gc[-3:] in float32, then stc = max(min(l, r) - gc[s_idx], |r - l|) in float64
++      auto med3 = [](float x, float y, float z) -> float {
++        const bool fx = std::isfinite(x), fy = std::isfinite(y), fz = std::isfinite(z);
++        const int c = fx + fy + fz;
++        if (c == 3) {
++          const float s = x + y + z;
++          const float mn = std::min(std::min(x, y), z), mx = std::max(std::max(x, y), z);
++          return s - mn - mx;
++        }
++        const float s = (fx ? x : 0.0f) + (fy ? y : 0.0f) + (fz ? z : 0.0f);
++        if (c == 2) return 0.5f * s;
++        if (c == 1) return s;
++        return kNaNf;
++      };
++      int n_vst = 0, n_ge5 = 0;
++      for (int s = 0; s < n_st; ++s) {
++        const float sl = med3(static_cast<float>(gm[0 * n_st + s]), static_cast<float>(gm[1 * n_st + s]),
++                              static_cast<float>(gm[2 * n_st + s]));
++        const float sr = med3(static_cast<float>(gm[(n_off - 3) * n_st + s]),
++                              static_cast<float>(gm[(n_off - 2) * n_st + s]),
++                              static_cast<float>(gm[(n_off - 1) * n_st + s]));
++        const double centre = gm[s_idx * n_st + s];
++        float mn;
++        if (std::isnan(sl) || std::isnan(sr)) mn = kNaNf; else mn = std::min(sl, sr);   // np.minimum propagates NaN
++        const double a = static_cast<double>(mn) - centre;
++        const double bb = static_cast<double>(std::fabs(sr - sl));
++        double stc;
++        if (std::isnan(a) || std::isnan(bb)) stc = kNaNd; else stc = std::max(a, bb);
++        if (std::isfinite(stc)) { ++n_vst; if (stc >= 5.0) ++n_ge5; }
++      }
++      r.n_vst = n_vst;
++      r.n_ge5 = n_ge5;
++      res[q] = r;
++    }
++  }
++  py::list out;
++  for (const auto& r : res) {
++    py::array_t<float> bl(3), br(3);
++    std::memcpy(bl.mutable_data(), r.bl, sizeof(r.bl));
++    std::memcpy(br.mutable_data(), r.br, sizeof(r.br));
++    out.append(py::make_tuple(r.rows_ok, r.trough, r.grad, bl, br, r.n_vst, r.n_ge5));
++  }
++  return out;
++}
++
++// ---------------------------------------------------------------------------------------------- median
++double median_f32(py::array_t<float, py::array::c_style | py::array::forcecast> arr) {
++  const py::ssize_t n = arr.size();
++  if (n <= 3) {
++    float tmp[3];
++    for (py::ssize_t k = 0; k < n; ++k) tmp[k] = arr.data()[k];
++    return median_f32_inplace(tmp, static_cast<size_t>(n));
++  }
++  std::vector<float> buf(arr.data(), arr.data() + n);
++  return median_f32_inplace(buf.data(), buf.size());
++}
++
++// fast_ops.fast_percentiles_2col for a finite (N, 2) float32 array, N >= 2: (lo[2], hi[2]) float32
++py::tuple percentiles_2col(py::array_t<float, py::array::c_style | py::array::forcecast> arr, double q_lo, double q_hi) {
++  auto b = arr.request();
++  if (b.ndim != 2 || b.shape[1] != 2 || b.shape[0] < 2) throw std::runtime_error("need (N>=2, 2)");
++  const py::ssize_t n = b.shape[0];
++  const float* a = static_cast<const float*>(b.ptr);
++  const double idx_lo = (q_lo / 100.0) * static_cast<double>(n - 1);
++  const double idx_hi = (q_hi / 100.0) * static_cast<double>(n - 1);
++  const py::ssize_t lo_f = static_cast<py::ssize_t>(std::floor(idx_lo)), lo_c = static_cast<py::ssize_t>(std::ceil(idx_lo));
++  const py::ssize_t hi_f = static_cast<py::ssize_t>(std::floor(idx_hi)), hi_c = static_cast<py::ssize_t>(std::ceil(idx_hi));
++  const float w_lo = static_cast<float>(idx_lo - static_cast<double>(lo_f));
++  const float w_hi = static_cast<float>(idx_hi - static_cast<double>(hi_f));
++  py::array_t<float> vlo(2), vhi(2);
++  float* ol = vlo.mutable_data();
++  float* oh = vhi.mutable_data();
++  {
++    py::gil_scoped_release release;
++    std::vector<float> col(n);
++    for (int c = 0; c < 2; ++c) {
++      for (py::ssize_t k = 0; k < n; ++k) col[k] = a[k * 2 + c];
++      auto kth = [&](py::ssize_t i) { std::nth_element(col.begin(), col.begin() + i, col.end(), nan_last_less); return col[i]; };
++      // order statistics are independent of the partition order, so separate selections give np.partition's values
++      const float plf = kth(lo_f), plc = kth(lo_c), phf = kth(hi_f), phc = kth(hi_c);
++      ol[c] = plf * (1.0f - w_lo) + plc * w_lo;
++      oh[c] = phf * (1.0f - w_hi) + phc * w_hi;
++    }
++  }
++  return py::make_tuple(vlo, vhi);
++}
++
++}  // namespace wp3pk
++
++void register_policy_kernels(py::module_& m) {
++  using namespace wp3pk;
++  m.def("deproject_roi_points_v2", &deproject_roi_points_v2, "deproject_roi_points_cpp without intermediate vectors");
++  m.def("build_heightmap_v2", &build_heightmap_v2, "build_heightmap_cpp without intermediate vectors");
++  m.def("depth_to_f32_roi", &depth_to_f32_roi, "policies._depth_to_float32_roi (uint16 path)");
++  m.def("depth_cues_batch", &depth_cues_batch, "_evaluate_depth_cues_only for many cuts of one direction");
++  m.def("bilinear_u8", &bilinear_u8, "bilinear_sample_fast (uint8) with NaN outside, float64 out");
++  m.def("sample_gray_bgr", &sample_gray_bgr, "gray + bgr bilinear samples for _sample_rgb_grids_batch");
++  m.def("stripe_peaks", &stripe_peaks, "_count_periodic_dark_peaks after projectPoints");
++  m.def("coarse_rgb_stats_batch", &coarse_rgb_stats_batch, "_coarse_rgb_cut_plausible statistics per cut");
++  m.def("median_f32", &median_f32, "fast_median_1d");
++  m.def("percentiles_2col", &percentiles_2col, "fast_percentiles_2col");
++}
+diff --git a/versions/v3/docs/SPEEDUP_LEVERS_11DEC.md b/versions/v3/docs/SPEEDUP_LEVERS_11DEC.md
+new file mode 100644
+index 0000000..774f55f
+--- /dev/null
++++ b/versions/v3/docs/SPEEDUP_LEVERS_11DEC.md
+@@ -0,0 +1,124 @@
++# WP3 speed-up levers (11 Dec)
++
++Five opt-in levers for the live pose loop and the cloud. Every lever is behind a flag and **off by default**,
++so the node behaves exactly as before until you switch one on. Each lever was checked for **bit-identical
++output**: the same pose/track digest on the replay benchmark, and the same WP3C payload bytes for the cloud.
++
++Base: `claude/lab-10dec-v3.3` (Tier-C 429a704, pairing fix 5f3f410, layered cloud v3 9fa5f16).
++Branch: `claude/project-thread-xe065y`. `ros/etee_hold.py` is untouched; there is no arm motion anywhere.
++
++## Measured gains (cloud container, no lab hardware)
++
++All numbers come from a 4-core Xeon VM at 2.1 GHz, which is roughly 2 to 3 times slower per core than
++the lab Ryzen 5 5600. Expect lower absolute times on the lab PC. The ratios carry over better than the
++absolute numbers. Scenes are synthetic 3-camera 848x480 renders at the 10 Dec lab camera distances and noise.
++
++| Lever | Flag | Before | After | Accuracy |
++|---|---|---|---|---|
++| 1. C++ policy kernels | `WP3_CPP_POLICY=1` | policy p50 21.1 ms, tick p95 29.5 ms | policy p50 15–16 ms, tick p95 ~19–24 ms | digest identical on lab4, separated4, triple_stack and 3 policies |
++| 2. Calibration check off the tick | `WP3_CALIB_CHECK_MODE=stagger` or `background` | spikes up to 11.9 ms | stagger p95 3.9 ms; background max 0.2 ms | digest identical |
++| 3. CPU pinning | `WP3_CPU_POSE`, `WP3_CPU_CLOUD`, `WP3_CPU_TICK_WORKER` | n/a in the VM | measure on the lab PC | no effect on the maths |
++| 4. C++ multi-core cloud | `WP3_CPP_CLOUD=1`, `WP3_CLOUD_THREADS=N` | NumPy: stride 3 61–70 ms, stride 1 458 ms, **120k-pt cloud 495 ms** | C++: stride 3 13 ms, stride 1 32 ms (4 thr), **120k-pt cloud 46.5 ms (4 thr)**; encode 1.6 to 0.5 ms | points, colours, normals, conf and WP3C bytes identical |
++| 5. Shared-memory epoch worker | `WP3_SHM_TICK=1` | 37.6 fps with 10 ms of node work per tick | 46.3 fps (+23%) | digest identical |
++
++The "120k-pt cloud" row uses all three cameras at full 848x480 resolution (stride 1), 387k input points
++and a 2 mm workspace voxel with a 0.6 x 0.6 m ROI, capped at 120,000 output points. In the VM, 4 threads
++split it as extract 10.6 ms, mask 1.7 ms, voxel fusion 27.4 ms and Python tail ~7 ms.
++
++**On the 60 fps / 16.7 ms target.** The VM reaches 46.5 ms for the 120k cloud. The lab PC has about 2.5x
++faster cores and 12 hardware threads, so something like 12–18 ms with `WP3_CLOUD_THREADS=6` is plausible.
++That is an estimate, not a measurement. It also needs the cameras to deliver 60 fps: on 10 Dec, 60 fps
++streams were worse than 30 fps over USB, so check the frame rate before judging the cloud.
++
++Lever 5 only pays off when the node itself is busy (decode, ROS callbacks, stitch hand-off, overlay).
++With an idle node it costs ~1–2 ms of copying per tick (59 to 52 fps in the bare bench), so leave it
++off unless the lab A/B shows a gain.
++
++### Why C++ and not the GPU for the pose maths (lever 4 as first planned)
++
++The per-camera depth maths in the pose step now run in C++ on the CPU. It is exact (bit-identical) and
++there is no host-to-GPU copy, which would cost about as much as the work itself for ~1 MB images. For the
++cloud, the existing Torch/ROCm stitcher (`gpu_mode:=rocm`) is still the GPU option; the new C++ path is
++the CPU fallback and is used only when the GPU path is not active.
++
++## Build (lab PC)
++
++```bash
++cd ~/engr7001-perception-tierc            # or wherever this branch is checked out
++git fetch origin claude/project-thread-xe065y && git checkout claude/project-thread-xe065y
++# or: git apply wp3_speedup_levers_11dec.patch on top of claude/lab-10dec-v3.3
++cd versions/v3
++bash cpp/build_cpp_core.sh                # adds -mavx2/-mfma automatically on the Ryzen; ABI_VERSION becomes 2
++python3 -c "from wp3_live.cpp_bridge import get_cpp_core as g; print(g().ABI_VERSION)"   # expect 2
++python3 -m pytest -q tests/test_speedup_levers_11dec.py tests/test_tier_c_cpp_acceleration.py
++```
++
++Rebuild the core after every pull: the Python side only uses the new kernels when ABI_VERSION >= 2.
++
++## A/B on the lab PC
++
++### Offline first (no cameras, 2 minutes)
++
++```bash
++cd versions/v3
++python3 bench/tick_replay_bench.py --scene lab4 --frames 30 --repeat 3 --npz /tmp/wp3npz --out /tmp/base.json
++WP3_CPP_POLICY=1 python3 bench/tick_replay_bench.py --scene lab4 --frames 30 --repeat 3 --npz /tmp/wp3npz --compare /tmp/base.json
++WP3_CPP_POLICY=1 python3 bench/tick_replay_bench.py --scene lab4 --frames 30 --repeat 3 --npz /tmp/wp3npz --calib-mode background --compare /tmp/base.json
++WP3_CPP_POLICY=1 python3 bench/tick_replay_bench.py --scene lab4 --frames 30 --repeat 3 --npz /tmp/wp3npz --calib-mode background \
++    --shm-tick --shm-cpus 1,7 --main-load-ms 10 --compare /tmp/base.json
++```
++
++Every `--compare` line must say `digest IDENTICAL`. If one says `DIFFERENT`, stop and send me the printed
++first differing frame.
++
++### Live, one lever at a time
++
++Use the usual live command and add the variables in front. Record `stage_timings_ms`, `gpu_telemetry` and
++`camera_health` from `/wp3_live/health`, plus the cloud node's timing message, for about 60 s each.
++
++| Step | Add to the launch | What to watch |
++|---|---|---|
++| A (baseline) | nothing | tick p50/p95, cloud Hz |
++| B, lever 1 | `WP3_CPP_POLICY=1` | `stage_timings_ms` total down by ~5 ms |
++| C, lever 2 | `WP3_CALIB_CHECK_MODE=background` (or ROS param `calibration_check_mode:=background`) | no 10–30 ms spikes; `camera_health.*.calibration` still updates |
++| D, lever 4 | `WP3_CPP_CLOUD=1 WP3_CLOUD_THREADS=4` | cloud `stitch_ms` and Hz; try 3, 4, 6 threads |
++| E, lever 3 | `WP3_CPU_POSE=0,6,1,7 WP3_CPU_CLOUD=2-4,8-10` (+ `taskset -c 5,11` on the ingest) | p95 jitter; run `lscpu -e` first to confirm SMT sibling numbering |
++| F, lever 5 | `WP3_SHM_TICK=1 WP3_CPU_TICK_WORKER=1,7` (ROS params `shm_tick:=true`, `shm_tick_inflight`) | `gpu_telemetry.shm_tick.worker_ms`, `dropped`; poses published per second |
++
++Revert any step by removing its variable; nothing is persisted. When lever 3 is on and `WP3_CLOUD_THREADS`
++is unset, the cloud node uses one thread per pinned CPU.
++
++### Lever 5 clean-up check
++
++```bash
++ls /dev/shm | grep wp3_tick         # one segment while the node runs
++# Ctrl+C the node, then:
++ls /dev/shm | grep wp3_tick         # must be empty; a crash leftover is swept on the next start
++```
++
++## What changed
++
++* `cpp/wp3_policy_kernels.cpp` (new): deprojection, heightmap, depth ROI, depth cues, RGB sampling,
++  stripe peaks, coarse RGB stats, median, percentiles. Matches NumPy's float32/float64 promotion and
++  median rules exactly.
++* `cpp/wp3_cloud_kernels.cpp` (new): multi-threaded band extraction, robot capsule mask, voxel fusion and
++  WP3C encoding. The voxel fusion partitions voxels by key hash, sums in input order and k-way merges in
++  key order, so the result does not depend on the thread count. A one-time probe matches NumPy's BLAS
++  3-term dot-product order (FMA chains), which keeps the points bit-identical.
++* `cpp/build_cpp_core.sh`: builds the three sources with `-ffp-contract=off` (no silent FMA) and
++  `-mfma/-mavx2` when the CPU has them; `WP3_CPP_MARCH` overrides.
++* `wp3_live/cpp_policy.py` (new): flag gates, thread count, BLAS order probe.
++* `wp3_live/calib_check.py`: `CalibrationMonitor(schedule=inline|stagger|background)`; a reset discards
++  pending background results.
++* `wp3_live/affinity.py` (new): CPU-list parsing and pinning of all threads of a process.
++* `wp3_live/shm_tick.py` (new): shared-memory epoch worker with stale-segment sweep, atexit and SIGTERM clean-up.
++* `live_node.py`: new params `calibration_check_mode`, `shm_tick`, `shm_tick_inflight`, `cpu_affinity`,
++  `tick_worker_cpu_affinity`. The tick is split into compute and `_tick_finish` (tracker and publish),
++  so Lever 5 can finish epochs on a collector thread. Results computed under an old calibration epoch are
++  dropped.
++* `layered_cloud_node.py`: `WP3_CPU_CLOUD` pinning before rclpy starts.
++* `bench/tick_replay_bench.py` (new) and `tests/test_speedup_levers_11dec.py` (new, 13 tests).
++
++Tests: 176 passed, 8 skipped, 2 xfailed with default flags and again with `WP3_CPP_POLICY=1 WP3_CPP_CLOUD=1
++WP3_CALIB_CHECK_MODE=background`. Not run here: the two rclpy suites (`test_stitch_decoupled.py`,
++`test_v4_gpu_and_stitcher.py`). Run them on the lab PC.
+diff --git a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py
+index ca4da7f..5d81b57 100644
+--- a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py
++++ b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/layered_cloud_node.py
+@@ -41,6 +41,7 @@ from wp3_live.gpu_env_stitcher import MultiViewEnvironmentStitcher, encode_wp3c_
+ from wp3_live.layered_cloud import LayeredCloud, depth_frame_matches, select_cloud_pairs
+ from wp3_live.rocm_venv_bridge import select_gpu_backend
+ from wp3_live.shm_ingest_client import ShmIngestClient
++from wp3_live.affinity import pin_current_process
+ 
+ configure_single_thread_libs()
+ 
+@@ -392,6 +393,11 @@ class LayeredCloudNode(Node):
+ 
+ 
+ def main(args=None) -> None:
++    # Lever 3: pin the cloud process before rclpy/DDS start their threads (WP3_CPU_CLOUD="2-4,8-10").
++    # The C++ stitcher then uses one worker per pinned CPU unless WP3_CLOUD_THREADS says otherwise.
++    cpus = pin_current_process('cloud')
++    if cpus and 'WP3_CLOUD_THREADS' not in os.environ:
++        os.environ['WP3_CLOUD_THREADS'] = str(len(cpus))
+     rclpy.init(args=args)
+     executor = MultiThreadedExecutor(num_threads=2)
+     node = None
+diff --git a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
+index a6475d8..e036765 100644
+--- a/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
++++ b/versions/v3/ros2_ws/src/wp3_live_perception/wp3_live_perception/live_node.py
+@@ -68,6 +68,8 @@ from wp3_live.gpu_object_detector import AsyncDetectorWorker, GPUObjectDetector
+ from wp3_live.io_worker import AsyncIOArtifactWriter  # noqa: E402
+ from wp3_live.overlay import render_overlay  # noqa: E402
+ from wp3_live.rocm_venv_bridge import select_gpu_backend  # noqa: E402
++from wp3_live.affinity import cpus_for, pin_current_process  # noqa: E402
++from wp3_live.shm_tick import ShmTickWorker, shm_tick_enabled  # noqa: E402
+ 
+ configure_single_thread_libs()
+ 
+@@ -152,6 +154,14 @@ class WP3LivePerceptionNode(Node):
+         # V3.2: per-camera table-plane check against the calibration; a camera in "mismatch" is not fused.
+         self.declare_parameter("calibration_check", True)
+         self.declare_parameter("plane_max_offset_mm", 15.0)
++        # Lever 2 (11 Dec): inline (V3.2) | stagger (one camera's plane check per tick) | background (worker thread)
++        self.declare_parameter("calibration_check_mode", os.environ.get("WP3_CALIB_CHECK_MODE", "inline"))
++        # Lever 5 (11 Dec): run the perception epoch in a shared-memory worker process, overlapped with the tick
++        self.declare_parameter("shm_tick", shm_tick_enabled())
++        self.declare_parameter("shm_tick_inflight", int(os.environ.get("WP3_SHM_TICK_INFLIGHT", "1")))
++        # Lever 3 (11 Dec): CPU lists ("0,6,1,7"); "" = env WP3_CPU_POSE / WP3_CPU_TICK_WORKER, else unpinned
++        self.declare_parameter("cpu_affinity", "")
++        self.declare_parameter("tick_worker_cpu_affinity", "")
+         # V3.2: optional tracker runtime switches ("" = keep JSON/dataclass default) & event-driven wakeup
+         self.declare_parameter("tracker_merge_overlapping", "")
+         self.declare_parameter("retire_on_observed_free", "")
+@@ -227,7 +237,7 @@ class WP3LivePerceptionNode(Node):
+             raise ValueError("plane_max_offset_mm must be positive and finite")
+         self.calib_monitor = CalibrationMonitor(plane=TablePlaneCheck(
+             max_offset_mm=plane_max_offset, warn_offset_mm=min(6.0, plane_max_offset),
+-        ))
++        ), schedule=str(self.get_parameter("calibration_check_mode").value).strip().lower() or "inline")
+         self.cfg = load_runtime_config(cfg_path, overrides=overrides)
+         self.cfg.thresholds = replace(self.cfg.thresholds, max_cross_view_skew_s=cross_view_max_skew_s)
+         self._calib_base = self.cfg.calib_epoch
+@@ -353,6 +363,24 @@ class WP3LivePerceptionNode(Node):
+         self._sensor_cb_group = ReentrantCallbackGroup()
+         self._tick_cb_group = MutuallyExclusiveCallbackGroup()
+         self._tick_lock = threading.Lock()
++        self._finish_lock = threading.Lock()          # tracker + publish; shared with the Lever 5 collector
++
++        # Lever 3: pin the node (and every thread it has started so far) before the heavy workers start
++        self._cpus = pin_current_process("pose", str(self.get_parameter("cpu_affinity").value).strip() or None,
++                                         logger=self.get_logger())
++        # Lever 5: shared-memory epoch worker (off by default)
++        self._shm_tick: ShmTickWorker | None = None
++        self._shm_pending: dict[int, dict[str, Any]] = {}
++        self._shm_stop_evt = threading.Event()
++        self._shm_collector: threading.Thread | None = None
++        if bool(self.get_parameter("shm_tick").value):
++            wcpus = cpus_for("tick_worker", str(self.get_parameter("tick_worker_cpu_affinity").value).strip() or None)
++            self._shm_tick = ShmTickWorker(self.cfg, max_inflight=int(self.get_parameter("shm_tick_inflight").value),
++                                           cpu_list=wcpus or None)
++            self._shm_collector = threading.Thread(target=self._shm_collect_loop, name="wp3_shm_collect", daemon=True)
++            self._shm_collector.start()
++            self.get_logger().info(f"[shm_tick] epoch worker on /dev/shm/{self._shm_tick.name} "
++                                   f"(inflight={self._shm_tick.max_inflight}, cpus={wcpus or 'any'})")
+ 
+         self._use_cpp_ingest = bool(self.get_parameter("use_cpp_ingest").value)
+         self._shm_client: ShmIngestClient | None = None
+@@ -503,8 +531,11 @@ class WP3LivePerceptionNode(Node):
+         (their poses were computed in the old geometry). Consumers see the new calibration_epoch string."""
+         self._calib_rev += 1
+         self.cfg.calib_epoch = f"{self._calib_base}#r{self._calib_rev}"
+-        self.tracker.reset()
++        with self._finish_lock:
++            self.tracker.reset()
+         self.calib_monitor.reset()
++        if getattr(self, "_shm_tick", None) is not None:
++            self._shm_tick.reset_temporal()
+         self.get_logger().warning(
+             f"calibration changed: {frame} moved {dt_mm:.1f} mm / {dr_deg:.2f} deg in /tf_static -> "
+             f"calibration_epoch={self.cfg.calib_epoch}; all tracks dropped and re-detected"
+@@ -879,7 +910,41 @@ class WP3LivePerceptionNode(Node):
+         finally:
+             self._tick_lock.release()
+ 
++    def _shm_collect_loop(self) -> None:
++        """Lever 5: finish each epoch as soon as the worker returns it (tracker, publish, overlay)."""
++        while not self._shm_stop_evt.is_set():
++            worker = self._shm_tick
++            if worker is None:
++                return
++            try:
++                with self._tick_lock:
++                    res = worker.poll(0.0)
++                if res is None:
++                    worker._conn.poll(0.02)   # sleep until a result is ready (or 20 ms)
++                    continue
++            except Exception as exc:
++                self.get_logger().error(f"[shm_tick] {exc}")
++                self._shm_stop_evt.wait(0.5)
++                continue
++            epoch_id, epoch, worker_ms = res
++            ctx = self._shm_pending.pop(epoch_id, None)
++            if ctx is None:
++                continue
++            if ctx["calib_epoch"] != self.cfg.calib_epoch:
++                continue                       # computed in the old geometry: never reaches the tracker
++            self._last_gpu_telemetry["shm_tick"] = {
++                "worker_ms": round(worker_ms, 2), "ipc_ms": round(worker.last_ipc_ms, 2),
++                "dropped": worker.dropped, "inflight": worker.inflight,
++            }
++            try:
++                with self._finish_lock:
++                    self._tick_finish(epoch, ctx)
++            except Exception as exc:
++                self.get_logger().error(f"[shm_tick] finish failed for epoch {epoch_id}: {exc!r}")
++
+     def _tick_impl(self) -> None:
++        if self._shm_tick is not None and self._shm_tick.busy:
++            return                             # worker still on the previous frame; pick the newest frame next tick
+         if self._use_cpp_ingest:
+             self._drain_shm_aux()
+         now_ns = self.get_clock().now().nanoseconds
+@@ -952,6 +1017,7 @@ class WP3LivePerceptionNode(Node):
+         calib_rejected: list[str] = []
+         if self.calibration_check:
+             views = {"wrist": wrist_vi, "side": side_vi, "third": third_vi}
++            self.calib_monitor.begin_tick()
+             ref = (0.5 * (self.cfg.roi_xyz_min[0] + self.cfg.roi_xyz_max[0]),
+                    0.5 * (self.cfg.roi_xyz_min[1] + self.cfg.roi_xyz_max[1]), 0.0)   # workspace centre on the table
+             for role, vi in views.items():
+@@ -965,6 +1031,17 @@ class WP3LivePerceptionNode(Node):
+             wrist_vi = None if "wrist" in calib_rejected else wrist_vi
+             side_vi = None if "side" in calib_rejected else side_vi
+             third_vi = None if "third" in calib_rejected else third_vi
++        ctx = {
++            "wrist_vi": wrist_vi, "side_vi": side_vi, "third_vi": third_vi, "cam_health": cam_health,
++            "calib_rejected": calib_rejected, "ext_masks": ext_masks, "now_ns": now_ns, "now_s": now_s,
++            "epoch_id": self._epoch_id, "calib_epoch": self.cfg.calib_epoch,
++        }
++        if self._shm_tick is not None:
++            if self._shm_tick.submit(wrist=wrist_vi, side=side_vi, third=third_vi, policy=self.policy, dwell=dwell,
++                                     robot_links=robot_links, epoch_id=self._epoch_id, external_masks=ext_masks,
++                                     config=self.cfg):
++                self._shm_pending[self._epoch_id] = ctx
++            return
+         epoch = run_perception_epoch(
+             wrist=wrist_vi,
+             side=side_vi,
+@@ -977,6 +1054,16 @@ class WP3LivePerceptionNode(Node):
+             temporal_cache=self.temporal_cache,
+             third=third_vi,
+         )
++        with self._finish_lock:
++            self._tick_finish(epoch, ctx)
++
++    def _tick_finish(self, epoch, ctx: dict[str, Any]) -> None:
++        """Tracker update + publishing for one epoch (inline, or from the Lever 5 collector thread)."""
++        wrist_vi, side_vi, third_vi = ctx["wrist_vi"], ctx["side_vi"], ctx["third_vi"]
++        cam_health, calib_rejected, ext_masks = ctx["cam_health"], ctx["calib_rejected"], ctx["ext_masks"]
++        now_ns, now_s, epoch_id = ctx["now_ns"], ctx["now_s"], ctx["epoch_id"]
++        if self._shm_tick is not None:
++            now_s = self.get_clock().now().nanoseconds * 1e-9   # tracker ages are judged at hand-over time
+         if calib_rejected:
+             epoch.evidence_log["calibration_rejected"] = list(calib_rejected)
+             if epoch.status == "no_valid_stream":
+@@ -984,7 +1071,7 @@ class WP3LivePerceptionNode(Node):
+         if self._mask_worker is not None and wrist_vi is not None and epoch.ambiguous_clusters:
+             bbox = tuple(epoch.evidence_log.get("bbox_2d", (0, 0, wrist_vi.cam.width, wrist_vi.cam.height)))
+             if len(bbox) == 4 and (bbox[2] - bbox[0]) >= 16 and (bbox[3] - bbox[1]) >= 16:
+-                self._mask_worker.submit(self._epoch_id, wrist_vi.stamp_ns, self.cfg.calib_epoch, "global", wrist_vi.rgb_img, bbox)
++                self._mask_worker.submit(epoch_id, wrist_vi.stamp_ns, self.cfg.calib_epoch, "global", wrist_vi.rgb_img, bbox)
+ 
+         side_fresh_ok = side_vi is not None and side_vi.is_fresh and not side_vi.is_frozen and side_vi.T_table_cam is not None
+         tracks = self.tracker.update(
+@@ -1039,7 +1126,7 @@ class WP3LivePerceptionNode(Node):
+         if stitched is not None:
+             if self._detector_worker is not None:
+                 self._detector_worker.submit(
+-                    self._epoch_id, self.cfg.calib_epoch, stitched.pts_xyz, stitched.rgb_u8,
++                    epoch_id, self.cfg.calib_epoch, stitched.pts_xyz, stitched.rgb_u8,
+                     {"wrist": wrist_vi, "tripod": side_vi, "third": third_vi}, tuple(tracks),
+                 )
+                 det_res = self._detector_worker.poll(self.cfg.calib_epoch)
+@@ -1056,7 +1143,7 @@ class WP3LivePerceptionNode(Node):
+                 gdets = []
+             if self._boundary_worker is not None:
+                 self._boundary_worker.submit(
+-                    self._epoch_id, self.cfg.calib_epoch, stitched.pts_xyz,
++                    epoch_id, self.cfg.calib_epoch, stitched.pts_xyz,
+                     tuple(tracks), gdets, tuple(epoch.ambiguous_clusters), ext_masks or [],
+                 )
+                 bnd_res = self._boundary_worker.poll(self.cfg.calib_epoch)
+@@ -1072,14 +1159,14 @@ class WP3LivePerceptionNode(Node):
+             epoch,
+             tracks,
+             self.cfg,
+-            epoch_id=self._epoch_id,
++            epoch_id=epoch_id,
+             publish_stamp_ns=publish_ns,
+             code_hash=self.code_hash,
+             camera_health=cam_health,
+         )
+         self.pub_scene.publish(String(data=json.dumps(payload)))
+         self.pub_health.publish(String(data=json.dumps({
+-            "epoch_id": self._epoch_id,
++            "epoch_id": epoch_id,
+             "tick_start_ns": now_ns,
+             "publish_stamp_ns": publish_ns,
+             "calibration_epoch": self.cfg.calib_epoch,
+@@ -1101,7 +1188,7 @@ class WP3LivePerceptionNode(Node):
+         self._publish_markers(header, tracks, epoch)
+ 
+         if self.pub_overlay_flag:
+-            need_save = self._io_writer is not None and self.save_dir is not None and (self._epoch_id % 15 == 1 or self._epoch_id <= 3)
++            need_save = self._io_writer is not None and self.save_dir is not None and (epoch_id % 15 == 1 or epoch_id <= 3)
+             need_pub = self.pub_overlay.get_subscription_count() > 0
+             ov_args = (
+                 wrist_vi.rgb_img if wrist_vi else None,
+@@ -1111,7 +1198,7 @@ class WP3LivePerceptionNode(Node):
+                 self.cfg.block,
+             )
+             ov_third = third_vi.rgb_img if third_vi else None
+-            ov_path = self.save_dir / "overlays" / f"overlay_{self._epoch_id:05d}.png" if need_save else None
++            ov_path = self.save_dir / "overlays" / f"overlay_{epoch_id:05d}.png" if need_save else None
+             if need_pub:
+                 bgr = render_overlay(*ov_args, third_rgb=ov_third)
+                 self.pub_overlay.publish(self.bridge.cv2_to_imgmsg(bgr, encoding="bgr8", header=header))
+@@ -1124,14 +1211,14 @@ class WP3LivePerceptionNode(Node):
+         if self._io_writer is not None:
+             self._io_writer.write_jsonl(json.dumps(payload))
+ 
+-        if self._epoch_id >= 5:
++        if epoch_id >= 5:
+             if not self._gc_frozen:
+                 gc.collect()
+                 gc.freeze()
+                 gc.disable()
+                 self._gc_frozen = True
+                 self._gc_we_disabled = True
+-            elif self._epoch_id % 15 == 0:
++            elif epoch_id % 15 == 0:
+                 gc.collect(0)
+         self._last_tick_end_ns = self.get_clock().now().nanoseconds
+ 
+@@ -1232,10 +1319,19 @@ class WP3LivePerceptionNode(Node):
+         if getattr(self, "_io_writer", None) is not None:
+             self._io_writer.stop()
+             self._io_writer = None
++        if getattr(self, "calib_monitor", None) is not None:
++            self.calib_monitor.close()
++        if getattr(self, "_shm_tick", None) is not None:
++            self._shm_stop_evt.set()
++            if self._shm_collector is not None:
++                self._shm_collector.join(timeout=1.0)
++            self._shm_tick.close()            # stops the worker and unlinks /dev/shm/wp3_tick_*
++            self._shm_tick = None
+         return super().destroy_node()
+ 
+ 
+ def main(args=None) -> None:
++    pin_current_process("pose")          # Lever 3 (WP3_CPU_POSE), before rclpy/DDS start their threads
+     rclpy.init(args=args)
+     node = WP3LivePerceptionNode()
+     executor = MultiThreadedExecutor(num_threads=4)   # sensors, perception tick, stitch timer (+1 spare)
+diff --git a/versions/v3/tests/test_speedup_levers_11dec.py b/versions/v3/tests/test_speedup_levers_11dec.py
+new file mode 100644
+index 0000000..dbd157f
+--- /dev/null
++++ b/versions/v3/tests/test_speedup_levers_11dec.py
+@@ -0,0 +1,273 @@
++"""11 Dec speed-up levers: every opt-in path must give the same bits as the default path.
++
++Lever 1  WP3_CPP_POLICY=1     C++ policy kernels           -> same poses/tracks digest, same kernel outputs
++Lever 2  calibration schedule stagger/background             -> same poses/tracks digest
++Lever 3  CPU affinity helper                                 -> parsing + pinning
++Lever 4  WP3_CPP_CLOUD=1      C++ multi-core cloud stitcher  -> same points and same WP3C payload bytes
++Lever 5  shared-memory epoch worker                          -> same digest, /dev/shm cleaned up
++"""
++from __future__ import annotations
++
++import os
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++V3 = Path(__file__).resolve().parents[1]
++if str(V3) not in sys.path:
++    sys.path.insert(0, str(V3))
++
++from wp3_live import cpp_policy  # noqa: E402
++from wp3_live.cpp_bridge import get_cpp_core  # noqa: E402
++
++_core = get_cpp_core()
++needs_core = pytest.mark.skipif(
++    _core is None or int(getattr(_core, "ABI_VERSION", 0)) < 2,
++    reason="C++ core with ABI>=2 not built (run cpp/build_cpp_core.sh)",
++)
++
++
++@pytest.fixture
++def flag(monkeypatch):
++    def _set(name: str, on: bool):
++        monkeypatch.setenv(name, "1" if on else "0")
++        cpp_policy.refresh()
++    yield _set
++    cpp_policy.refresh()
++
++
++# ------------------------------------------------------------------ small 3-camera sequence for the digests
++
++W_SMALL, H_SMALL, N_FRAMES = 424, 240, 6
++
++
++@pytest.fixture(scope="module")
++def sequence():
++    from bench.tick_replay_bench import render_sequence
++    return render_sequence("lab4", N_FRAMES, width=W_SMALL, height=H_SMALL)
++
++
++def _run_digest(sequence, *, calib_mode="inline", shm=False):
++    from bench.tick_replay_bench import LIVE_CFG, pose_digest
++    from wp3_live import ViewInput, run_perception_epoch
++    from wp3_live.calib_check import CalibrationMonitor
++    from wp3_live.config import load_runtime_config
++    from wp3_live.dwell_gate import DwellStatus
++    from wp3_live.fusion_tracker import tracker_from_config
++    from wp3_live.temporal_cache import EpochTemporalCache
++
++    cams, frames = sequence
++    (cw, Tw), (cs, Ts), (ct, Tt) = cams
++    cfg = load_runtime_config(str(LIVE_CFG), overrides={"enable_v3_regions": False})
++    tracker = tracker_from_config(cfg)
++    mon = CalibrationMonitor(schedule=calib_mode)
++    dwell = DwellStatus(True, True, True, True, 0.0, 0.1, 0.2, 80.0, "ok")
++    temporal = EpochTemporalCache()
++    worker = None
++    if shm:
++        from wp3_live.shm_tick import ShmTickWorker
++        worker = ShmTickWorker(cfg, max_inflight=1, slot_bytes=3 * W_SMALL * H_SMALL * 5 + 1024)
++    out, statuses = [], []
++    try:
++        for k in range(2 * N_FRAMES):            # two loops: exercises the temporal cache on repeats
++            fr = frames[k % N_FRAMES]
++            stamp = 1_000_000_000 + k * 33_333_333
++            now_s = stamp * 1e-9 + 0.05
++            wv = ViewInput("wrist", cw, fr["wrist"][0], fr["wrist"][1], Tw, stamp, stamp)
++            sv = ViewInput("tripod", cs, fr["tripod"][0], fr["tripod"][1], Ts, stamp, stamp)
++            tv = ViewInput("third", ct, fr["third"][0], fr["third"][1], Tt, stamp, stamp)
++            mon.begin_tick()
++            for role, vi in (("wrist", wv), ("side", sv), ("third", tv)):
++                statuses.append(mon.observe(role, now_s, vi.depth_raw, vi.cam.rays_f32, vi.cam.depth_scale_m,
++                                            vi.T_table_cam, ref_xyz_table=(0.0, 0.0, 0.0)))
++            if worker is not None:
++                assert worker.submit(wrist=wv, side=sv, third=tv, policy="merged_corroborated", dwell=dwell,
++                                     robot_links=None, epoch_id=k + 1, config=cfg)
++                res = None
++                while res is None:
++                    res = worker.poll(5.0)
++                _, ep, _ = res
++            else:
++                ep = run_perception_epoch(wrist=wv, side=sv, third=tv, config=cfg, dwell=dwell, epoch_id=k + 1,
++                                          temporal_cache=temporal)
++            tracks = tracker.update(ep.poses, ep.pose_sources, ep.stamp_ns, now_s, side_fresh_global=True,
++                                    pose_side_visible=ep.pose_side_visible, free_space=ep.free_space)
++            out.append((ep, list(tracks)))
++    finally:
++        mon.close()
++        if worker is not None:
++            name = worker.name
++            worker.close()
++            assert not Path("/dev/shm", name).exists(), "shm segment left behind"
++    digest, rows = pose_digest(out)
++    assert any(r["poses"] for r in rows), "scene produced no poses; the digest would prove nothing"
++    return digest
++
++
++@pytest.fixture(scope="module")
++def baseline_digest(sequence):
++    os.environ["WP3_CPP_POLICY"] = "0"
++    os.environ["WP3_CPP_CLOUD"] = "0"
++    cpp_policy.refresh()
++    return _run_digest(sequence)
++
++
++# ------------------------------------------------------------------ Lever 1
++
++@needs_core
++def test_lever1_policy_kernels_same_digest(sequence, baseline_digest, flag):
++    flag("WP3_CPP_POLICY", True)
++    assert cpp_policy.policy_kernels() is not None
++    assert _run_digest(sequence) == baseline_digest
++
++
++@needs_core
++def test_lever1_median_and_percentiles_match_numpy(flag):
++    from wp3_live.fast_ops import fast_median_1d, fast_percentiles_2col
++    rng = np.random.default_rng(3)
++    cases = [rng.normal(size=n).astype(dt) for n in (4, 5, 6, 7, 64, 65, 1001) for dt in (np.float32, np.float64)]
++    with_nan = rng.normal(size=33).astype(np.float32)
++    with_nan[[2, 9]] = np.nan
++    cases.append(with_nan)   # NaN handling must follow np.median
++    for a in cases:
++        flag("WP3_CPP_POLICY", False)
++        ref = fast_median_1d(a.copy())
++        flag("WP3_CPP_POLICY", True)
++        got = fast_median_1d(a.copy())
++        assert (np.isnan(ref) and np.isnan(got)) or ref == got, (a.dtype, a.size, ref, got)
++    for n in (3, 10, 257):
++        a = rng.normal(size=(n, 2)).astype(np.float32)
++        flag("WP3_CPP_POLICY", False)
++        ref = fast_percentiles_2col(a.copy())
++        flag("WP3_CPP_POLICY", True)
++        got = fast_percentiles_2col(a.copy())
++        np.testing.assert_array_equal(np.asarray(ref), np.asarray(got))
++
++
++@needs_core
++def test_lever1_depth_to_float32_roi_matches(flag):
++    from types import SimpleNamespace
++
++    from wp3_live.policies import _depth_to_float32_roi
++    cam = SimpleNamespace(depth_scale_m=0.001)
++    rng = np.random.default_rng(5)
++    d = rng.integers(0, 3000, size=(120, 160)).astype(np.uint16)
++    d[::7, ::5] = 0
++    for bbox in ((0, 0, 160, 120), (13, 7, 101, 88)):
++        flag("WP3_CPP_POLICY", False)
++        ref = _depth_to_float32_roi(d, cam, bbox)
++        flag("WP3_CPP_POLICY", True)
++        got = _depth_to_float32_roi(d, cam, bbox)
++        np.testing.assert_array_equal(ref, got)
++
++
++# ------------------------------------------------------------------ Lever 2
++
++@pytest.mark.parametrize("mode", ["stagger", "background"])
++def test_lever2_calibration_schedule_same_digest(sequence, baseline_digest, mode):
++    assert _run_digest(sequence, calib_mode=mode) == baseline_digest
++
++
++def test_lever2_background_reset_discards_stale_results():
++    from wp3_live.calib_check import CalibrationMonitor
++    mon = CalibrationMonitor(schedule="background")
++    try:
++        mon.reset()
++        mon.begin_tick()
++        assert isinstance(mon.diagnostics("wrist"), dict)
++    finally:
++        mon.close()
++
++
++# ------------------------------------------------------------------ Lever 3
++
++def test_lever3_parse_cpu_list():
++    from wp3_live.affinity import parse_cpu_list
++    assert parse_cpu_list("") == []
++    assert parse_cpu_list("0-2,6") == [0, 1, 2, 6]
++    assert parse_cpu_list(" 3, 1,3 ") == [3, 1]
++    with pytest.raises(ValueError):
++        parse_cpu_list("4-2")
++
++
++@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="Linux only")
++def test_lever3_pin_current_process_restores(monkeypatch):
++    from wp3_live.affinity import pin_current_process
++    before = os.sched_getaffinity(0)
++    first = min(before)
++    monkeypatch.setenv("WP3_CPU_CLOUD", f"{first},99999")    # a missing CPU is dropped, not fatal
++    try:
++        assert pin_current_process("cloud") == [first]
++        assert os.sched_getaffinity(0) == {first}
++    finally:
++        os.sched_setaffinity(0, before)
++    monkeypatch.delenv("WP3_CPU_CLOUD")
++    assert pin_current_process("cloud") == []
++
++
++# ------------------------------------------------------------------ Lever 4
++
++@needs_core
++@pytest.mark.parametrize("include_background", [True, False])
++def test_lever4_cpp_cloud_payload_identical(sequence, flag, include_background):
++    from wp3_live.gpu_env_stitcher import MultiViewEnvironmentStitcher, encode_wp3c_binary
++    cams, frames = sequence
++    q6 = [0.0, -0.5, -0.8, 0.0, 1.2, 0.0]
++    st = MultiViewEnvironmentStitcher(use_gpu=False, stride=1, max_points=120000, roi_max=(0.18, 0.18, 0.55))
++    for i in (0, 3):
++        views = {r: {"depth_raw": frames[i][r][1], "rgb_img": frames[i][r][0], "rays_f32": c.rays_f32,
++                     "depth_scale_m": 0.001, "T_table_cam": T.astype(np.float32)}
++                 for (c, T), r in zip(cams, ("wrist", "tripod", "third"))}
++        res = {}
++        for on in (False, True):
++            flag("WP3_CPP_CLOUD", on)
++            env = st.stitch(views, q6=q6, include_background=include_background, split_normals=True,
++                            batch_readback=True, workspace_point_limit=96000, background_point_limit=24000)
++            res[on] = (env, encode_wp3c_binary(env, seq=1, stamp_ns=5, calib_epoch=3))
++        (e0, p0), (e1, p1) = res[False], res[True]
++        assert len(e0.pts_xyz) > 1000
++        assert e0.per_view_counts == e1.per_view_counts
++        assert e0.workspace_count == e1.workspace_count
++        assert e0.masked_robot_points == e1.masked_robot_points
++        np.testing.assert_array_equal(e0.pts_xyz, e1.pts_xyz)
++        np.testing.assert_array_equal(e0.rgb_u8, e1.rgb_u8)
++        np.testing.assert_array_equal(e0.normals, e1.normals)
++        np.testing.assert_array_equal(e0.conf_f32, e1.conf_f32)
++        assert p0 == p1, "WP3C payload bytes differ"
++
++
++@needs_core
++def test_lever4_thread_count_does_not_change_result(sequence, flag, monkeypatch):
++    from wp3_live.gpu_env_stitcher import MultiViewEnvironmentStitcher, encode_wp3c_binary
++    cams, frames = sequence
++    views = {r: {"depth_raw": frames[1][r][1], "rgb_img": frames[1][r][0], "rays_f32": c.rays_f32,
++                 "depth_scale_m": 0.001, "T_table_cam": T.astype(np.float32)}
++             for (c, T), r in zip(cams, ("wrist", "tripod", "third"))}
++    st = MultiViewEnvironmentStitcher(use_gpu=False, stride=1, max_points=120000)
++    flag("WP3_CPP_CLOUD", True)
++    payloads = set()
++    for n in ("1", "2", "5"):
++        monkeypatch.setenv("WP3_CLOUD_THREADS", n)
++        env = st.stitch(views, q6=None, include_background=True, split_normals=True)
++        payloads.add(encode_wp3c_binary(env, seq=1, stamp_ns=5, calib_epoch=3))
++    assert len(payloads) == 1
++
++
++# ------------------------------------------------------------------ Lever 5
++
++def test_lever5_shm_worker_same_digest_and_cleanup(sequence, baseline_digest):
++    assert _run_digest(sequence, shm=True) == baseline_digest
++
++
++def test_lever5_sweeps_stale_segments(tmp_path):
++    from wp3_live.shm_tick import sweep_stale_segments
++    dead = tmp_path / "wp3_tick_999999999_deadbeef"
++    alive = tmp_path / f"wp3_tick_{os.getpid()}_cafe"
++    other = tmp_path / "wp3_ingest_x"
++    for p in (dead, alive, other):
++        p.write_bytes(b"x")
++    removed = sweep_stale_segments(str(tmp_path))
++    assert removed == [dead.name]
++    assert alive.exists() and other.exists() and not dead.exists()
+diff --git a/versions/v3/wp3_live/affinity.py b/versions/v3/wp3_live/affinity.py
+new file mode 100644
+index 0000000..dad103a
+--- /dev/null
++++ b/versions/v3/wp3_live/affinity.py
+@@ -0,0 +1,96 @@
++"""Lever 3: pin each WP3 process to its own CPU cores.
++
++Off unless an env var or node parameter names a CPU list. Lists use the ``taskset -c`` syntax: ``"0-2,6"``.
++
++=====================  ==================================  ===============================================
++process                env var                             typical Ryzen 5 5600 split (6 cores/12 threads)
++=====================  ==================================  ===============================================
++pose node (wp3_live)   ``WP3_CPU_POSE``                    ``0,6,1,7``     (2 physical cores)
++layered cloud node     ``WP3_CPU_CLOUD``                   ``2-4,8-10``    (3 physical cores)
++shm tick worker        ``WP3_CPU_TICK_WORKER``             ``1,7``         (Lever 5 only)
++C++ ingest             ``taskset -c 5,11 <ingest cmd>``    ``5,11``
++=====================  ==================================  ===============================================
++
++On Linux, logical CPU n and n+6 are the two SMT threads of one core on a 5600; check with
++``lscpu -e`` on the lab PC before copying these lists.
++
++``pin_current_process(role)`` also returns the list, so callers can size thread pools to it
++(the cloud node passes ``len(cpus)`` as the C++ stitcher thread count when ``WP3_CLOUD_THREADS`` is unset).
++"""
++
++from __future__ import annotations
++
++import os
++
++ENV_BY_ROLE = {
++    "pose": "WP3_CPU_POSE",
++    "cloud": "WP3_CPU_CLOUD",
++    "tick_worker": "WP3_CPU_TICK_WORKER",
++}
++
++
++def parse_cpu_list(spec: str | None) -> list[int]:
++    """Parse ``"0-2,6"`` into ``[0, 1, 2, 6]``. Empty or ``None`` gives ``[]``."""
++    out: list[int] = []
++    if not spec:
++        return out
++    for part in str(spec).replace(" ", "").split(","):
++        if not part:
++            continue
++        if "-" in part:
++            a, b = part.split("-", 1)
++            lo, hi = int(a), int(b)
++            if hi < lo:
++                raise ValueError(f"bad cpu range {part!r}")
++            out.extend(range(lo, hi + 1))
++        else:
++            out.append(int(part))
++    seen: set[int] = set()
++    uniq = []
++    for c in out:
++        if c < 0:
++            raise ValueError(f"negative cpu {c}")
++        if c not in seen:
++            seen.add(c)
++            uniq.append(c)
++    return uniq
++
++
++def cpus_for(role: str, override: str | None = None) -> list[int]:
++    spec = override if override else os.environ.get(ENV_BY_ROLE.get(role, ""), "")
++    return parse_cpu_list(spec)
++
++
++def pin_current_process(role: str, override: str | None = None, *, logger=None) -> list[int]:
++    """Pin this process (all its threads, present and future) to the role's CPU list.
++
++    Returns the list actually applied, or ``[]`` when nothing was configured or pinning is unsupported.
++    CPUs that do not exist on this machine are dropped with a warning rather than failing the launch.
++    """
++    cpus = cpus_for(role, override)
++    if not cpus or not hasattr(os, "sched_setaffinity"):
++        return []
++    try:
++        allowed = set(os.sched_getaffinity(0))
++    except OSError:
++        allowed = set(range(os.cpu_count() or 1))
++    use = [c for c in cpus if c in allowed]
++    dropped = [c for c in cpus if c not in allowed]
++    if dropped and logger is not None:
++        logger.warning(f"[affinity] {role}: CPUs {dropped} not available here, ignored")
++    if not use:
++        return []
++    # sched_setaffinity(0) only covers the calling thread (new threads inherit it), so also pin every
++    # thread that already exists (DDS, executor, pools started before this call).
++    os.sched_setaffinity(0, use)
++    try:
++        for tid in os.listdir("/proc/self/task"):
++            try:
++                os.sched_setaffinity(int(tid), use)
++            except OSError:
++                pass
++    except OSError:
++        pass
++    if logger is not None:
++        logger.info(f"[affinity] {role} pinned to CPUs {use}")
++    return use
+diff --git a/versions/v3/wp3_live/calib_check.py b/versions/v3/wp3_live/calib_check.py
+index dbbecfb..0e0cb1a 100644
+--- a/versions/v3/wp3_live/calib_check.py
++++ b/versions/v3/wp3_live/calib_check.py
+@@ -96,6 +96,12 @@ class TablePlaneCheck:
+               min_depth_m: float = 0.15, max_depth_m: float = 2.0,
+               ref_xyz_table: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> PlaneCheckResult:
+         d = np.asarray(depth_raw)[:: self.stride, :: self.stride]
++        return self.check_strided(d, rays_f32, depth_scale_m, T_table_cam, min_depth_m, max_depth_m, ref_xyz_table)
++
++    def check_strided(self, d: np.ndarray, rays_f32: np.ndarray, depth_scale_m: float, T_table_cam: np.ndarray,
++                      min_depth_m: float = 0.15, max_depth_m: float = 2.0,
++                      ref_xyz_table: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> PlaneCheckResult:
++        """``check`` on a depth image already subsampled with ``[::stride, ::stride]`` (rays are full size)."""
+         rays = rays_f32[:: self.stride, :: self.stride].reshape(-1, 3).astype(np.float64)
+         z = d.reshape(-1).astype(np.float64)
+         if np.issubdtype(d.dtype, np.integer):
+@@ -143,28 +149,54 @@ class _RoleState:
+ @dataclass
+ class CalibrationMonitor:
+     """Rate-limited table-plane checks with hysteresis. ``mismatch`` after ``bad_to_trip`` consecutive failures,
+-    back to ``ok`` only after ``good_to_clear`` consecutive passes. ``unverified`` checks change nothing."""
++    back to ``ok`` only after ``good_to_clear`` consecutive passes. ``unverified`` checks change nothing.
++
++    ``schedule`` (Lever 2, 11 Dec 2026; the plane fit costs 4-5 ms per camera, and all three cameras used to come
++    due on the same tick, a 10-30 ms spike once a second on the lab PC):
++
++    * ``inline`` (default, V3.2 behaviour): every due camera is checked inside the tick.
++    * ``stagger``: at most ``max_checks_per_tick`` due cameras are checked per tick (call ``begin_tick()`` once per
++      tick); a deferred camera is checked on the next tick. Same check, same hysteresis, same 1 s period: only the
++      check moves by one or two ticks, so the spike becomes one 4-5 ms check.
++    * ``background``: the check runs on one worker thread (the RANSAC matrix work in NumPy/BLAS releases the GIL)
++      on a private copy of the subsampled depth; the result is applied on the first ``observe()`` after it
++      finishes, so a status change lands one tick later than inline. At most one check per camera in flight.
++    """
+ 
+     period_s: float = 1.0
+     bad_to_trip: int = 2
+     good_to_clear: int = 3
+     plane: TablePlaneCheck = field(default_factory=TablePlaneCheck)
++    schedule: str = "inline"
++    max_checks_per_tick: int = 1
+     _roles: dict[str, _RoleState] = field(default_factory=dict)
++    _budget: int = 1 << 30
++    _generation: int = 0
++    _pending: dict[str, Any] = field(default_factory=dict)
++    _executor: Any = None
++
++    def __post_init__(self) -> None:
++        if self.schedule not in ("inline", "stagger", "background"):
++            raise ValueError(f"calibration check schedule must be inline|stagger|background, got {self.schedule!r}")
+ 
+     def reset(self) -> None:
+         self._roles.clear()
++        self._pending.clear()             # results computed against the old calibration are discarded
++        self._generation += 1
++
++    def close(self) -> None:
++        if self._executor is not None:
++            self._executor.shutdown(wait=False, cancel_futures=True)
++            self._executor = None
++
++    def begin_tick(self) -> None:
++        """Start of a node tick: refill the stagger budget."""
++        self._budget = int(self.max_checks_per_tick) if self.schedule == "stagger" else (1 << 30)
+ 
+     def status(self, role: str) -> str:
+         return self._roles.get(role, _RoleState()).status
+ 
+-    def observe(self, role: str, now_s: float, depth_raw, rays_f32, depth_scale_m: float, T_table_cam,
+-                ref_xyz_table: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> str:
+-        """Returns "ok", "suspect" (fused, reported), "mismatch" (do not fuse) or "unverified"."""
+-        st = self._roles.setdefault(role, _RoleState())
+-        if T_table_cam is None or (now_s - st.last_check_s) < self.period_s:
+-            return st.status
+-        st.last_check_s = now_s
+-        res = self.plane.check(depth_raw, rays_f32, depth_scale_m, T_table_cam, ref_xyz_table=ref_xyz_table)
++    def _apply(self, st: _RoleState, res: PlaneCheckResult) -> None:
+         st.last = res
+         if res.status == "mismatch":
+             st.bad_run, st.good_run = st.bad_run + 1, 0
+@@ -174,6 +206,42 @@ class CalibrationMonitor:
+             st.good_run, st.bad_run = st.good_run + 1, 0
+             if st.status != "mismatch" or st.good_run >= self.good_to_clear:
+                 st.status = res.status
++
++    def observe(self, role: str, now_s: float, depth_raw, rays_f32, depth_scale_m: float, T_table_cam,
++                ref_xyz_table: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> str:
++        """Returns "ok", "suspect" (fused, reported), "mismatch" (do not fuse) or "unverified"."""
++        st = self._roles.setdefault(role, _RoleState())
++        if self.schedule == "background":
++            pend = self._pending.get(role)
++            if pend is not None and pend[1].done():
++                del self._pending[role]
++                if pend[0] == self._generation:
++                    try:
++                        self._apply(st, pend[1].result())
++                    except Exception:     # a failed check changes nothing, like "unverified"
++                        pass
++        if T_table_cam is None or (now_s - st.last_check_s) < self.period_s:
++            return st.status
++        if self.schedule == "stagger":
++            if self._budget <= 0:
++                return st.status          # due, but another camera used this tick's check: try next tick
++            self._budget -= 1
++        if self.schedule == "background":
++            if role in self._pending:
++                return st.status
++            if self._executor is None:
++                from concurrent.futures import ThreadPoolExecutor
++                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wp3_calib_check")
++            st.last_check_s = now_s
++            d_s = np.array(np.asarray(depth_raw)[:: self.plane.stride, :: self.plane.stride], copy=True)
++            T = np.array(T_table_cam, dtype=np.float64, copy=True)
++            fut = self._executor.submit(self.plane.check_strided, d_s, rays_f32, depth_scale_m, T,
++                                        ref_xyz_table=ref_xyz_table)
++            self._pending[role] = (self._generation, fut)
++            return st.status
++        st.last_check_s = now_s
++        res = self.plane.check(depth_raw, rays_f32, depth_scale_m, T_table_cam, ref_xyz_table=ref_xyz_table)
++        self._apply(st, res)
+         return st.status
+ 
+     def diagnostics(self, role: str) -> dict[str, Any]:
+diff --git a/versions/v3/wp3_live/cpp_policy.py b/versions/v3/wp3_live/cpp_policy.py
+new file mode 100644
+index 0000000..0c1e576
+--- /dev/null
++++ b/versions/v3/wp3_live/cpp_policy.py
+@@ -0,0 +1,105 @@
++"""Opt-in switch for the Lever 1 C++ policy-step kernels (cpp/wp3_policy_kernels.cpp).
++
++``WP3_CPP_POLICY=1`` routes the hot policy-step loops (deprojection, heightmap, depth cues, bilinear RGB
++sampling, stripe peaks, coarse RGB gate, small medians) through bit-exact C++ kernels in ``_wp3_cpp_core``.
++Default off. ``tests/test_cpp_policy_parity.py`` checks every kernel against the NumPy reference, and
++``bench/tick_replay_bench.py --compare`` checks the published poses are identical.
++
++The flag is read once per process (call ``refresh()`` after changing the environment in tests).
++"""
++from __future__ import annotations
++
++import os
++from typing import Any
++
++_PK: Any | None = None
++_READ = False
++
++
++def refresh() -> None:
++    global _READ, _PK, _CK_READ, _CK
++    _READ = False
++    _PK = None
++    _CK_READ = False
++    _CK = None
++
++
++def policy_kernels() -> Any | None:
++    """The C++ module when WP3_CPP_POLICY is on and the module has the ABI 2 kernels, else None."""
++    global _PK, _READ
++    if _READ:
++        return _PK
++    _READ = True
++    _PK = None
++    if os.environ.get("WP3_CPP_POLICY", "0").strip().lower() not in ("1", "true", "on", "yes"):
++        return None
++    from .cpp_bridge import get_cpp_core
++    mod = get_cpp_core()
++    if mod is not None and int(getattr(mod, "ABI_VERSION", 0)) >= 2 and hasattr(mod, "depth_cues_batch"):
++        _PK = mod
++    return _PK
++
++
++_CK: Any | None = None
++_CK_READ = False
++
++
++def cloud_kernels() -> Any | None:
++    """Lever 4: the multi-core C++ cloud stitcher/encoder when WP3_CPP_CLOUD=1 (default off), else None.
++
++    Only replaces the CPU (NumPy) stitcher path; a ROCm/CUDA Torch stitcher keeps its GPU path."""
++    global _CK, _CK_READ
++    if _CK_READ:
++        return _CK
++    _CK_READ = True
++    _CK = None
++    if os.environ.get("WP3_CPP_CLOUD", "0").strip().lower() not in ("1", "true", "on", "yes"):
++        return None
++    from .cpp_bridge import get_cpp_core
++    mod = get_cpp_core()
++    if mod is not None and hasattr(mod, "stitch_cloud"):
++        _CK = mod
++    return _CK
++
++
++def cloud_threads() -> int:
++    """Worker threads for the C++ cloud kernels (WP3_CLOUD_THREADS, default 3 of the Ryzen 5600's 6 cores)."""
++    try:
++        return max(1, min(16, int(os.environ.get("WP3_CLOUD_THREADS", "3"))))
++    except ValueError:
++        return 3
++
++
++_DOT3: tuple[int, int] | None = None
++
++
++def blas_dot3_codes() -> tuple[int, int]:
++    """(gemm, gemv) evaluation-order codes for the C++ 3-term dot products.
++
++    NumPy sends float32 ``(N, 3) @ (3, 3)`` and ``(N, 3) @ (3,)`` to BLAS, whose kernels may use FMA in a
++    machine-specific order. This probes the installed BLAS once with random data and picks the C++ order that
++    reproduces it bit for bit (code 0 = plain left-to-right if none matches)."""
++    global _DOT3
++    if _DOT3 is not None:
++        return _DOT3
++    import numpy as np
++    from .cpp_bridge import get_cpp_core
++    mod = get_cpp_core()
++    if mod is None or not hasattr(mod, "dot3_probe"):
++        _DOT3 = (0, 0)
++        return _DOT3
++    rng = np.random.default_rng(12345)
++    x = rng.normal(size=(4096, 3)).astype(np.float32)
++    M = rng.normal(size=(3, 3)).astype(np.float32)
++    v = rng.normal(size=3).astype(np.float32)
++    ref_gemm = (x @ M.T)[:, 1]
++    ref_gemv = x @ v
++    codes = range(13)
++
++    def pick(ref, y):
++        for c in codes:
++            if np.array_equal(mod.dot3_probe(x, np.ascontiguousarray(y), c), ref):
++                return c
++        return 0
++    _DOT3 = (pick(ref_gemm, M[1]), pick(ref_gemv, v))
++    return _DOT3
+diff --git a/versions/v3/wp3_live/fast_ops.py b/versions/v3/wp3_live/fast_ops.py
+index 1ff8523..5806ae0 100644
+--- a/versions/v3/wp3_live/fast_ops.py
++++ b/versions/v3/wp3_live/fast_ops.py
+@@ -35,6 +35,11 @@ def fast_median_1d(arr: np.ndarray) -> float:
+     """Fast 1D median using O(n) np.partition without numpy._ureduce overhead."""
+     a = np.asarray(arr, dtype=np.float32).ravel()
+     n = a.size
++    if n > 3:
++        from .cpp_policy import policy_kernels
++        _pk = policy_kernels()
++        if _pk is not None:
++            return _pk.median_f32(a)
+     if n == 0:
+         return float("nan")
+     if n == 1:
+@@ -65,6 +70,11 @@ def fast_percentiles_2col(
+     if n == 1:
+         v = a[0].copy()
+         return v, v.copy()
++    if a.ndim == 2 and a.shape[1] == 2:
++        from .cpp_policy import policy_kernels
++        _pk = policy_kernels()
++        if _pk is not None:
++            return _pk.percentiles_2col(a, float(q_lo), float(q_hi))
+     idx_lo = (q_lo / 100.0) * (n - 1)
+     idx_hi = (q_hi / 100.0) * (n - 1)
+     lo_f = int(math.floor(idx_lo))
+diff --git a/versions/v3/wp3_live/geometry_cache.py b/versions/v3/wp3_live/geometry_cache.py
+index 724cda0..ba0310f 100644
+--- a/versions/v3/wp3_live/geometry_cache.py
++++ b/versions/v3/wp3_live/geometry_cache.py
+@@ -624,7 +624,9 @@ def deproject_roi_points_fast(
+         T = np.asarray(T_table_cam, dtype=np.float64).reshape(4, 4)
+         R_f32 = np.ascontiguousarray(T[:3, :3], dtype=np.float32)
+         t_f32 = np.ascontiguousarray(T[:3, 3], dtype=np.float32)
+-        pts_tbl, rgb_out = _cpp.deproject_roi_points_cpp(
++        from .cpp_policy import policy_kernels
++        _pk = policy_kernels()
++        pts_tbl, rgb_out = (_pk.deproject_roi_points_v2 if _pk is not None else _cpp.deproject_roi_points_cpp)(
+             depth_raw,
+             rgb_img,
+             cam.rays_f32,
+diff --git a/versions/v3/wp3_live/gpu_env_stitcher.py b/versions/v3/wp3_live/gpu_env_stitcher.py
+index 9c0fcdb..617df10 100755
+--- a/versions/v3/wp3_live/gpu_env_stitcher.py
++++ b/versions/v3/wp3_live/gpu_env_stitcher.py
+@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
+ 
+ import numpy as np
+ 
++from .cpp_policy import blas_dot3_codes, cloud_kernels, cloud_threads
+ from .arm_fk_mask import (
+     compute_arm_capsules,
+     filter_points_outside_capsules_np,
+@@ -96,6 +97,11 @@ def encode_wp3c_binary(env: StitchedEnvironment, *, seq: int = 0, stamp_ns: int
+     if n == 0:
+         return _pack_header(mode_id, flags, 0, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), 0, **hdr_args)
+ 
++    ck = cloud_kernels() if keep is None and mode_id == 0 else None
++    if ck is not None:
++        bmin, bmax, rec_u8 = ck.encode_wp3c_records(pts, np.asarray(env.rgb_u8, np.uint8), np.asarray(env.normals, np.float32),
++                                                    np.asarray(env.conf_f32, np.float32), cloud_threads())
++        return _pack_header(mode_id, flags, n, bmin, bmax, n_tris, **hdr_args) + rec_u8.tobytes()
+     bmin = pts.min(axis=0)
+     bmax = np.maximum(pts.max(axis=0), bmin + 1e-3)
+     span = bmax - bmin
+@@ -601,6 +607,12 @@ class MultiViewEnvironmentStitcher:
+         all_pts, all_rgb, all_nrm, all_conf = [], [], [], []
+         per_view: dict[str, int] = {}
+         on_gpu = self._torch is not None and self._device is not None and self._device.type == 'cuda'
++        ck = None if on_gpu else cloud_kernels()
++        if ck is not None:
++            return self._stitch_cpp(ck, views, t0, q6=q6, drive_joint=drive_joint, T_frame_world=T_frame_world,
++                                    frame_id=frame_id, mode=mode, include_background=include_background,
++                                    split_normals=split_normals, workspace_point_limit=workspace_point_limit,
++                                    background_point_limit=background_point_limit)
+ 
+         for role, v in views.items():
+             if v is None:
+@@ -709,6 +721,51 @@ class MultiViewEnvironmentStitcher:
+                 layers = tuple(np.concatenate((live, static)) for live, static in zip(layers, background))
+             pts_f, rgb_f, nrm_f, cnf_f = layers
+ 
++        return self._finish(pts_f, rgb_f, nrm_f, cnf_f, n_roi_pts, t0, frame_id=frame_id, mode=mode,
++                            per_view=per_view, masked_count=masked_count)
++
++    def _stitch_cpp(self, ck, views, t0, *, q6, drive_joint, T_frame_world, frame_id, mode, include_background,
++                    split_normals, workspace_point_limit, background_point_limit) -> StitchedEnvironment:
++        """Lever 4: the CPU path above in one multi-core C++ call (cpp/wp3_cloud_kernels.cpp)."""
++        per_view: dict[str, int] = {}
++        items = []
++        for role, v in views.items():
++            if v is None:
++                continue
++            if isinstance(v, Mapping):
++                d = {'depth_raw': v['depth_raw'], 'rgb_img': v['rgb_img'], 'rays_f32': v['rays_f32'],
++                     'depth_scale_m': float(v.get('depth_scale_m', 0.001)), 'T_table_cam': v.get('T_table_cam')}
++            else:
++                d = {'depth_raw': v.depth_raw, 'rgb_img': v.rgb_img, 'rays_f32': v.cam.rays_f32,
++                     'depth_scale_m': float(v.cam.depth_scale_m), 'T_table_cam': v.T_table_cam}
++            if d['T_table_cam'] is None or d['depth_raw'] is None or d['rgb_img'] is None:
++                per_view[role] = 0
++                continue
++            items.append((role, d))
++        caps = []
++        for a, b, r in compute_arm_capsules(q6, T_target_world=T_frame_world, drive_joint=drive_joint):
++            a32, b32 = np.asarray(a, np.float32), np.asarray(b, np.float32)
++            ab = b32 - a32
++            caps.append((a32.tolist(), b32.tolist(), float(np.dot(ab, ab)), float(r)))
++        if not items:
++            return self._finish(np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8), np.zeros((0, 3), np.float32),
++                                np.zeros((0,), np.float32), 0, t0, frame_id=frame_id, mode=mode, per_view=per_view,
++                                masked_count=0)
++        tup = lambda a: (float(a[0]), float(a[1]), float(a[2]))  # noqa: E731
++        pts_f, rgb_f, nrm_f, cnf_f, n_roi_pts, pv, masked, self.last_cpp_timing = ck.stitch_cloud(
++            items, caps, tup(self.bounds_min), tup(self.bounds_max), tup(self.roi_min), tup(self.roi_max),
++            int(self.stride), float(self.voxel_roi_m), float(self.voxel_env_m), bool(include_background),
++            bool(split_normals), -1 if workspace_point_limit is None else int(workspace_point_limit),
++            -1 if background_point_limit is None else int(background_point_limit), cloud_threads(),
++            *blas_dot3_codes(),
++        )
++        per_view.update(pv)
++        if not any(pv.values()):
++            masked = 0     # NumPy path: no extracted view -> early return with masked_robot_points=0
++        return self._finish(pts_f, rgb_f, nrm_f, cnf_f, int(n_roi_pts), t0, frame_id=frame_id, mode=mode,
++                            per_view=per_view, masked_count=int(masked))
++
++    def _finish(self, pts_f, rgb_f, nrm_f, cnf_f, n_roi_pts, t0, *, frame_id, mode, per_view, masked_count):
+         if len(pts_f) > self.max_points:
+             # 4 Dec 2026 (twin lab): the point budget goes to the workspace first (fine ROI voxels kept whole), the
+             # coarse environment fills what is left; before, both were thinned evenly, blurring the workspace.
+diff --git a/versions/v3/wp3_live/heightmap_core.py b/versions/v3/wp3_live/heightmap_core.py
+index dd1830d..fcea5e5 100644
+--- a/versions/v3/wp3_live/heightmap_core.py
++++ b/versions/v3/wp3_live/heightmap_core.py
+@@ -77,7 +77,10 @@ def build_heightmap_fast(
+     from .cpp_bridge import get_cpp_core
+     _cpp = get_cpp_core()
+     if _cpp is not None:
+-        h_out, h_filled, c_rgb, c_val, cnts, flat_out, pts_out, rgb_out = _cpp.build_heightmap_cpp(
++        from .cpp_policy import policy_kernels
++        _pk = policy_kernels()
++        h_out, h_filled, c_rgb, c_val, cnts, flat_out, pts_out, rgb_out = (
++            _pk.build_heightmap_v2 if _pk is not None else _cpp.build_heightmap_cpp)(
+             np.asarray(pts_tbl, dtype=np.float32),
+             np.asarray(rgb_pts, dtype=np.uint8) if rgb_pts is not None else None,
+             float(grid.x0), float(grid.y0), float(grid.cell_m),
+diff --git a/versions/v3/wp3_live/policies.py b/versions/v3/wp3_live/policies.py
+index 7f5f37b..e2c3583 100644
+--- a/versions/v3/wp3_live/policies.py
++++ b/versions/v3/wp3_live/policies.py
+@@ -48,6 +48,8 @@ from .side_verifier import (
+     detect_side_facade_slots,
+     score_partition_multiview,
+ )
++from .cpp_policy import policy_kernels
++from .proposals import min_area_rect_cached
+ from .temporal_cache import EpochTemporalCache, WarmStartEntry
+ from .tiling import ViewDepth
+ from .v3_regions import robot_unknown_cells, run_v3_regions
+@@ -503,7 +505,7 @@ def _occlusion_truncated_hypotheses(
+         ring = cv2.dilate(cells, kern).astype(bool) & ~cells.astype(bool)
+         return int(np.count_nonzero(ring & occluder))
+ 
+-    rect = cv2.minAreaRect(xy)
++    rect = min_area_rect_cached(xy)
+     box = cv2.boxPoints(rect)
+     out: list[tuple[PartitionHypothesis, np.ndarray]] = []
+     for v in (box[1] - box[0], box[2] - box[1]):
+@@ -561,6 +563,12 @@ def _depth_to_float32_roi(
+ ) -> np.ndarray:
+     if np.issubdtype(depth_raw.dtype, np.floating):
+         return depth_raw.astype(np.float32, copy=False)
++    _pk = policy_kernels()
++    if _pk is not None and depth_raw.dtype == np.uint16 and depth_raw.ndim == 2:
++        H, W = depth_raw.shape
++        u0, v0, u1, v1 = bbox if bbox is not None else (0, 0, W, H)
++        if min(u0, v0, u1, v1) >= 0:      # negative bounds keep numpy's wrap-around semantics below
++            return _pk.depth_to_f32_roi(depth_raw, float(cam.depth_scale_m), int(u0), int(v0), int(u1), int(v1))
+     if bbox is None:
+         return depth_raw.astype(np.float32) * np.float32(cam.depth_scale_m)
+     H, W = depth_raw.shape[:2]
+diff --git a/versions/v3/wp3_live/proposals.py b/versions/v3/wp3_live/proposals.py
+index 8387be6..1b81797 100644
+--- a/versions/v3/wp3_live/proposals.py
++++ b/versions/v3/wp3_live/proposals.py
+@@ -9,6 +9,7 @@ import cv2
+ import numpy as np
+ 
+ from .config import BlockSpec, PolicyThresholds
++from .cpp_policy import policy_kernels
+ from .fast_ops import (
+     bilinear_sample_fast,
+     fast_median_1d,
+@@ -382,6 +383,12 @@ def _count_periodic_dark_peaks(
+     pts3[:, :, 2] = np.float32(z_top)
+     uv, _ = cv2.projectPoints(pts3.reshape(-1, 3), img_ctx.rvec_ct, img_ctx.tvec_ct, img_ctx.K, img_ctx.D)
+     uv = uv.reshape(-1, 2)
++    _pk = policy_kernels()
++    if _pk is not None and img_ctx.gray_img.dtype == np.uint8:
++        step = (hi_a - lo_a) / max(1, n_along)
++        return int(_pk.stripe_peaks(img_ctx.gray_img, np.asarray(uv, dtype=np.float32), n_along, n_st,
++                                    max(3, int(round(0.006 / step))), max(2, int(round(0.004 / step))),
++                                    float(blackhat_thresh)))
+     gvals, inside = _bilinear_sample(img_ctx.gray_img, uv)
+     ggrid = np.where(inside, gvals, np.float32(np.nan)).reshape(n_along, n_st)
+     valid_a = np.sum(np.isfinite(ggrid), axis=1) >= 5
+@@ -464,6 +471,10 @@ def _sample_rgb_grids_batch(
+     pts3[:, :, :, 2] = np.float32(z_top)
+     uv_all, _ = cv2.projectPoints(pts3.reshape(-1, 3), img_ctx.rvec_ct, img_ctx.tvec_ct, img_ctx.K, img_ctx.D)
+     uv_all = uv_all.reshape(-1, 2)
++    _pk = policy_kernels()
++    if _pk is not None and img_ctx.gray_img.dtype == np.uint8 and img_ctx.rgb_img.dtype == np.uint8:
++        g_all, bgr_all = _pk.sample_gray_bgr(img_ctx.gray_img, img_ctx.rgb_img, np.asarray(uv_all, dtype=np.float32))
++        return g_all.reshape(n_cuts, n_off, n_st), bgr_all.reshape(n_cuts, n_off, n_st, 3)
+     g_all, in_all = _bilinear_sample(img_ctx.gray_img, uv_all)
+     bgr_all, _ = _bilinear_sample(img_ctx.bgr_img, uv_all)
+     g_grids = np.where(in_all, g_all, np.float32(np.nan)).reshape(n_cuts, n_off, n_st)
+@@ -673,6 +684,35 @@ def _coarse_rgb_cut_plausible(
+     return float(np.mean(stc_c[vst_c] >= 5.0)) >= 0.25
+ 
+ 
++_MAR_MEMO: list = [None, None]
++
++
++def min_area_rect_cached(xy: np.ndarray):
++    """cv2.minAreaRect, reusing the last result for an identical point array when WP3_CPP_POLICY is on (the
++    partition search and the occlusion-truncation search fit the same oversized component in one epoch)."""
++    if policy_kernels() is None:
++        return cv2.minAreaRect(xy)
++    key = (xy.shape, xy.dtype.str, xy.tobytes())
++    if _MAR_MEMO[0] == key:
++        return _MAR_MEMO[1]
++    rect = cv2.minAreaRect(xy)
++    _MAR_MEMO[0], _MAR_MEMO[1] = key, rect
++    return rect
++
++
++def _coarse_rgb_plausible_from_stats(st: tuple, th: PolicyThresholds) -> bool:
++    """_coarse_rgb_cut_plausible from the C++ statistics (same decisions; the norm stays in NumPy for parity)."""
++    rows_ok, trough_c, grad_c, bl_c, br_c, n_vst, n_ge5 = st
++    if not rows_ok:
++        return False
++    cstep_c = float(np.linalg.norm(bl_c - br_c))
++    if not ((trough_c >= 0.40 * th.rgb_trough_min and grad_c >= 0.40 * th.rgb_grad_min) or cstep_c >= 0.50 * th.rgb_color_step_min):
++        return False
++    if n_vst < 4:
++        return False
++    return float(n_ge5 / n_vst) >= 0.25
++
++
+ def evaluate_warm_start_hypothesis(
+     pts_xyz: np.ndarray,
+     img_ctx: ImageProjectionContext | None,
+@@ -759,7 +799,7 @@ def enumerate_partition_hypotheses(
+     centered = xy.astype(np.float64) - c_xy
+     cov = (centered.T @ centered) / max(1, len(xy) - 1)
+     _, vecs = np.linalg.eigh(cov)
+-    rect = cv2.minAreaRect(xy)
++    rect = min_area_rect_cached(xy)
+     box = cv2.boxPoints(rect)
+     # Edge-aligned minAreaRect directions take precedence in the 5 deg de-duplication below: a small end
+     # stagger tilts the PCA axis by ~4 deg, which previously evicted the exact edge direction (3 mm dead zone).
+@@ -817,10 +857,17 @@ def enumerate_partition_hypotheses(
+         s_span = float((p_hi - margin) - s0)
+ 
+         # Evaluate cheap depth cues first
+-        depth_by_idx: dict[int, tuple[float, float, float, bool, bool]] = {
+-            idx_c: _evaluate_depth_cues_only(heights, along - cv_m, th)
+-            for idx_c, cv_m in enumerate(unique_vals)
+-        }
++        _pk = policy_kernels()
++        if _pk is not None:
++            depth_by_idx: dict[int, tuple[float, float, float, bool, bool]] = dict(enumerate(_pk.depth_cues_batch(
++                heights, along, [float(v) for v in unique_vals], float(th.flank_inner_m), float(th.flank_outer_m),
++                int(th.flank_min_pts), float(th.depth_step_min_m), float(th.face_step_min_m),
++                float(th.depth_trough_min_m))))
++        else:
++            depth_by_idx = {
++                idx_c: _evaluate_depth_cues_only(heights, along - cv_m, th)
++                for idx_c, cv_m in enumerate(unique_vals)
++            }
+ 
+         # Coarse-to-fine batched RGB sampling across candidate cuts:
+         # Stage A samples 11 even stations; Stage B fills 10 odd stations ONLY for surviving cuts!
+@@ -832,10 +879,17 @@ def enumerate_partition_hypotheses(
+                 st_even = s0 + s_span * _EVEN_UNIT_F32
+                 gc_all, bc_all = _sample_rgb_grids_batch(unique_vals, d, perp_d, z_top, offsets, st_even, img_ctx)
+                 keep_idxs = []
+-                for idx_c in range(len(unique_vals)):
+-                    d_ok = depth_by_idx[idx_c][3] or depth_by_idx[idx_c][4]
+-                    if d_ok or _coarse_rgb_cut_plausible(gc_all[idx_c], bc_all[idx_c], th):
+-                        keep_idxs.append(idx_c)
++                if _pk is not None:
++                    need = [i for i in range(len(unique_vals)) if not (depth_by_idx[i][3] or depth_by_idx[i][4])]
++                    stats = dict(zip(need, _pk.coarse_rgb_stats_batch(gc_all, bc_all, np.asarray(need, np.int64))))
++                    for idx_c in range(len(unique_vals)):
++                        if idx_c not in stats or _coarse_rgb_plausible_from_stats(stats[idx_c], th):
++                            keep_idxs.append(idx_c)
++                else:
++                    for idx_c in range(len(unique_vals)):
++                        d_ok = depth_by_idx[idx_c][3] or depth_by_idx[idx_c][4]
++                        if d_ok or _coarse_rgb_cut_plausible(gc_all[idx_c], bc_all[idx_c], th):
++                            keep_idxs.append(idx_c)
+                 active_idxs = keep_idxs
+                 if keep_idxs:
+                     st_odd = s0 + s_span * _ODD_UNIT_F32
+diff --git a/versions/v3/wp3_live/shm_tick.py b/versions/v3/wp3_live/shm_tick.py
+new file mode 100644
+index 0000000..607f525
+--- /dev/null
++++ b/versions/v3/wp3_live/shm_tick.py
+@@ -0,0 +1,382 @@
++"""Lever 5: run ``run_perception_epoch`` in a pinned worker process, overlapped with the node's own tick.
++
++Opt-in with ``WP3_SHM_TICK=1`` (or the node parameter ``shm_tick:=true``); off by default.
++
++How it works
++------------
++* The node keeps frame selection, decoding, the calibration check, the tracker and publishing. Only the
++  perception epoch (the heavy part) moves to one worker process, so it no longer shares the GIL with the
++  ROS callbacks, the stitcher hand-off or the overlay writer.
++* The RGB and depth images of every view are copied into a ring of slots in one POSIX shared-memory segment
++  (``/dev/shm/wp3_tick_<pid>_<rand>``). Only small metadata (intrinsics, transforms, stamps, dwell, robot
++  links) goes through the pipe. The camera models are rebuilt once in the worker from K/D (deterministic,
++  so the ray grids are the same bits).
++* Up to ``max_inflight`` epochs (default 1) can be queued. While the worker computes epoch N the node is free
++  to select and pre-process frame N+1. ``poll()`` returns finished epochs in order.
++* There is exactly one worker, and it owns the ``EpochTemporalCache``, so every epoch sees the same state and
++  inputs as the inline path: the poses are bit-identical. The only difference is that the tracker
++  receives an epoch up to one tick later (throughput goes up; per-frame latency does not drop).
++
++Clean-up of /dev/shm
++--------------------
++The segment is created by the node and unlinked by ``close()``, by an ``atexit`` hook and by a SIGTERM/SIGINT
++chain handler. On start, segments named ``wp3_tick_<pid>_*`` whose pid is no longer alive are removed
++(crash leftovers). The worker only attaches; it never unlinks, and it exits when the pipe closes.
++"""
++
++from __future__ import annotations
++
++import atexit
++import multiprocessing as mp
++import os
++import secrets
++import signal
++import threading
++import time
++from collections import deque
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++
++SHM_PREFIX = "wp3_tick_"
++_ALIGN = 64
++
++
++def shm_tick_enabled() -> bool:
++    return os.environ.get("WP3_SHM_TICK", "0").strip().lower() in ("1", "true", "yes", "on")
++
++
++def _pid_alive(pid: int) -> bool:
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    return True
++
++
++def sweep_stale_segments(shm_dir: str = "/dev/shm") -> list[str]:
++    """Remove ``wp3_tick_<pid>_*`` segments left behind by processes that no longer exist."""
++    removed: list[str] = []
++    d = Path(shm_dir)
++    if not d.is_dir():
++        return removed
++    for p in d.glob(SHM_PREFIX + "*"):
++        try:
++            pid = int(p.name[len(SHM_PREFIX):].split("_", 1)[0])
++        except ValueError:
++            continue
++        if pid != os.getpid() and not _pid_alive(pid):
++            try:
++                p.unlink()
++                removed.append(p.name)
++            except OSError:
++                pass
++    return removed
++
++
++def _round_up(n: int) -> int:
++    return (n + _ALIGN - 1) // _ALIGN * _ALIGN
++
++
++@dataclass
++class _CamSpec:
++    camera_id: str
++    width: int
++    height: int
++    K: tuple
++    D: tuple
++    frame_id: str
++    depth_scale_m: float
++
++
++def _cam_spec(cam) -> _CamSpec:
++    return _CamSpec(cam.camera_id, int(cam.width), int(cam.height),
++                    tuple(np.asarray(cam.K, dtype=np.float64).ravel().tolist()),
++                    tuple(np.asarray(cam.D, dtype=np.float64).ravel().tolist()),
++                    cam.frame_id, float(cam.depth_scale_m))
++
++
++def _strip_result(ep) -> None:
++    """Drop the image copies held by the projection contexts before pickling the result back.
++
++    The overlay only uses their projection (K, D, rvec, tvec); the node still holds the images themselves.
++    """
++    empty = np.zeros((0, 0, 3), dtype=np.uint8)
++    for name in ("primary_img_ctx", "side_img_ctx", "third_img_ctx"):
++        ctx = getattr(ep, name, None)
++        if ctx is not None:
++            ctx.bgr_img = empty
++            ctx.rgb_img = empty
++            ctx._gray = None
++
++
++# --------------------------------------------------------------------------- worker process
++
++def _worker_main(conn, shm_name: str, config, cpu_list: list[int] | None) -> None:  # pragma: no cover - subprocess
++    from multiprocessing import shared_memory
++
++    from .fast_ops import configure_single_thread_libs
++    from .geometry_cache import CameraModel
++    from .policies import ViewInput, run_perception_epoch
++    from .temporal_cache import EpochTemporalCache
++
++    try:
++        signal.signal(signal.SIGINT, signal.SIG_IGN)   # the parent owns shutdown
++    except (ValueError, OSError):
++        pass
++    if cpu_list:
++        try:
++            os.sched_setaffinity(0, cpu_list)
++        except (AttributeError, OSError):
++            pass
++    # Attach without tracking (3.13+). On 3.12 the attach registers the name again with the parent's resource
++    # tracker, which keeps a set, so that is a no-op; the parent's unlink() is still the only clean-up.
++    try:
++        shm = shared_memory.SharedMemory(name=shm_name, create=False, track=False)
++    except TypeError:
++        shm = shared_memory.SharedMemory(name=shm_name, create=False)
++    configure_single_thread_libs()        # same 1-thread BLAS/OpenCV setup as the node
++    cams: dict[tuple, Any] = {}
++    temporal = EpochTemporalCache()
++    try:
++        while True:
++            try:
++                msg = conn.recv()
++            except (EOFError, OSError):
++                break
++            if msg is None:
++                break
++            if msg.get("op") == "reset":
++                temporal = EpochTemporalCache()
++                continue
++            t0 = time.perf_counter()
++            views: dict[str, Any] = {}
++            for key, vm in msg["views"].items():
++                if vm is None:
++                    views[key] = None
++                    continue
++                cs: _CamSpec = vm["cam"]
++                ck = (cs.camera_id, cs.width, cs.height, cs.K, cs.D, cs.frame_id, cs.depth_scale_m)
++                cam = cams.get(ck)
++                if cam is None:
++                    cam = CameraModel(cs.camera_id, cs.width, cs.height, np.asarray(cs.K).reshape(3, 3),
++                                      np.asarray(cs.D), cs.frame_id, cs.depth_scale_m)
++                    cams[ck] = cam
++                rgb = np.ndarray(vm["rgb_shape"], dtype=np.uint8, buffer=shm.buf, offset=vm["rgb_off"])
++                depth = np.ndarray(vm["depth_shape"], dtype=np.dtype(vm["depth_dtype"]), buffer=shm.buf,
++                                   offset=vm["depth_off"])
++                views[key] = ViewInput(vm["role"], cam, rgb, depth, vm["T"], vm["stamp_ns"], vm["rx_ns"],
++                                       vm["is_fresh"], vm["is_frozen"], vm["pose_frame_mode"])
++            try:
++                if msg.get("config") is not None:
++                    config = msg["config"]
++                ep = run_perception_epoch(
++                    wrist=views.get("wrist"), side=views.get("side"), third=views.get("third"),
++                    config=config, policy=msg["policy"], dwell=msg["dwell"],
++                    robot_links=msg["robot_links"], epoch_id=msg["epoch_id"], external_masks=msg["external_masks"],
++                    temporal_cache=temporal,
++                )
++                _strip_result(ep)
++                # nothing may keep a view into the slot once the result has been sent
++                views.clear()
++                conn.send({"epoch_id": msg["epoch_id"], "slot": msg["slot"], "epoch": ep,
++                           "worker_ms": (time.perf_counter() - t0) * 1e3})
++            except Exception as exc:  # report, keep serving
++                views.clear()
++                conn.send({"epoch_id": msg["epoch_id"], "slot": msg["slot"], "error": repr(exc)})
++    finally:
++        try:
++            shm.close()
++        except Exception:
++            pass
++        try:
++            conn.close()
++        except Exception:
++            pass
++
++
++# --------------------------------------------------------------------------- parent side
++
++_LIVE: "set[ShmTickWorker]" = set()
++_PREV_HANDLERS: dict[int, Any] = {}
++
++
++def _close_all() -> None:
++    for w in list(_LIVE):
++        w.close()
++
++
++def _chain_signal(signum, frame):  # pragma: no cover - signal path
++    _close_all()
++    prev = _PREV_HANDLERS.get(signum)
++    if callable(prev):
++        prev(signum, frame)
++    elif prev == signal.SIG_DFL:
++        signal.signal(signum, signal.SIG_DFL)
++        os.kill(os.getpid(), signum)
++
++
++def _install_cleanup_hooks() -> None:
++    if _PREV_HANDLERS or threading.current_thread() is not threading.main_thread():
++        return
++    atexit.register(_close_all)
++    for sig in (signal.SIGTERM,):
++        try:
++            _PREV_HANDLERS[sig] = signal.getsignal(sig)
++            signal.signal(sig, _chain_signal)
++        except (ValueError, OSError):
++            pass
++
++
++class ShmTickWorker:
++    """One perception-epoch worker process fed through a shared-memory slot ring."""
++
++    def __init__(self, config, *, max_inflight: int = 1, cpu_list: list[int] | None = None,
++                 slot_bytes: int | None = None, start_method: str = "spawn") -> None:
++        from multiprocessing import shared_memory
++
++        sweep_stale_segments()
++        _install_cleanup_hooks()
++        self.max_inflight = max(1, int(max_inflight))
++        self.n_slots = self.max_inflight + 1
++        # default slot: three 1280x720 RGB + uint16 depth views
++        self.slot_bytes = int(slot_bytes or 3 * _round_up(1280 * 720 * 5) + 4 * _ALIGN)
++        self.name = f"{SHM_PREFIX}{os.getpid()}_{secrets.token_hex(4)}"
++        self._shm = shared_memory.SharedMemory(name=self.name, create=True, size=self.slot_bytes * self.n_slots)
++        self._config = config
++        self._sent_calib = getattr(config, "calib_epoch", None)
++        ctx = mp.get_context(start_method)
++        self._conn, child = ctx.Pipe(duplex=True)
++        self._proc = ctx.Process(target=_worker_main, args=(child, self.name, config, cpu_list),
++                                 name="wp3_shm_tick", daemon=True)
++        self._proc.start()
++        child.close()
++        self._free = deque(range(self.n_slots))
++        self._inflight: deque[int] = deque()
++        self._closed = False
++        self.dropped = 0
++        self.last_worker_ms = 0.0
++        self.last_ipc_ms = 0.0
++        _LIVE.add(self)
++
++    # -- submit / poll ------------------------------------------------------------------------------------------
++    @property
++    def busy(self) -> bool:
++        return len(self._inflight) >= self.max_inflight
++
++    @property
++    def inflight(self) -> int:
++        return len(self._inflight)
++
++    def submit(self, *, wrist, side, third, policy: str, dwell, robot_links, epoch_id: int, external_masks=None,
++               config=None) -> bool:
++        """Queue one epoch. Returns False (and counts a drop) when the worker is still busy."""
++        if self._closed or not self._proc.is_alive():
++            raise RuntimeError("shm tick worker is not running")
++        if self.busy or not self._free:
++            self.dropped += 1
++            return False
++        t0 = time.perf_counter()
++        slot = self._free.popleft()
++        base = slot * self.slot_bytes
++        off = base
++        metas: dict[str, Any] = {}
++        buf = self._shm.buf
++        for key, vi in (("wrist", wrist), ("side", side), ("third", third)):
++            if vi is None:
++                metas[key] = None
++                continue
++            rgb = np.ascontiguousarray(vi.rgb_img, dtype=np.uint8)
++            depth = np.ascontiguousarray(vi.depth_raw)
++            need = _round_up(rgb.nbytes) + _round_up(depth.nbytes)
++            if off + need > base + self.slot_bytes:
++                self._free.appendleft(slot)
++                raise ValueError(f"views need more than slot_bytes={self.slot_bytes}; raise slot_bytes")
++            np.ndarray(rgb.shape, np.uint8, buffer=buf, offset=off)[...] = rgb
++            rgb_off = off
++            off += _round_up(rgb.nbytes)
++            np.ndarray(depth.shape, depth.dtype, buffer=buf, offset=off)[...] = depth
++            depth_off = off
++            off += _round_up(depth.nbytes)
++            metas[key] = {
++                "role": vi.role, "cam": _cam_spec(vi.cam), "T": None if vi.T_table_cam is None else np.array(vi.T_table_cam),
++                "stamp_ns": int(vi.stamp_ns), "rx_ns": int(vi.rx_ns), "is_fresh": bool(vi.is_fresh),
++                "is_frozen": bool(vi.is_frozen), "pose_frame_mode": vi.pose_frame_mode,
++                "rgb_off": rgb_off, "rgb_shape": rgb.shape, "depth_off": depth_off, "depth_shape": depth.shape,
++                "depth_dtype": depth.dtype.str,
++            }
++        # the config is re-sent only when it changes (another object, or a new calibration epoch)
++        send_cfg = None
++        if config is not None and (config is not self._config or getattr(config, "calib_epoch", None) != self._sent_calib):
++            send_cfg = config
++            self._config = config
++            self._sent_calib = getattr(config, "calib_epoch", None)
++        self._conn.send({"op": "epoch", "slot": slot, "views": metas, "policy": policy, "dwell": dwell,
++                         "robot_links": robot_links, "epoch_id": int(epoch_id), "external_masks": external_masks,
++                         "config": send_cfg})
++        self._inflight.append(slot)
++        self.last_ipc_ms = (time.perf_counter() - t0) * 1e3
++        return True
++
++    def poll(self, timeout_s: float = 0.0):
++        """Return the oldest finished ``(epoch_id, EpochResult, worker_ms)`` or None. Raises on worker errors."""
++        if not self._inflight:
++            return None
++        if not self._conn.poll(timeout_s):
++            if not self._proc.is_alive():
++                raise RuntimeError("shm tick worker died")
++            return None
++        res = self._conn.recv()
++        slot = self._inflight.popleft()
++        self._free.append(slot)
++        if "error" in res:
++            raise RuntimeError(f"shm tick worker failed on epoch {res['epoch_id']}: {res['error']}")
++        self.last_worker_ms = float(res.get("worker_ms", 0.0))
++        return res["epoch_id"], res["epoch"], self.last_worker_ms
++
++    def reset_temporal(self) -> None:
++        """Clear the worker's EpochTemporalCache (e.g. after a calibration change)."""
++        if not self._closed:
++            self._conn.send({"op": "reset"})
++
++    # -- shutdown -----------------------------------------------------------------------------------------------
++    def close(self, timeout_s: float = 1.0) -> None:
++        if self._closed:
++            return
++        self._closed = True
++        _LIVE.discard(self)
++        try:
++            self._conn.send(None)
++        except Exception:
++            pass
++        try:
++            self._proc.join(timeout_s)
++            if self._proc.is_alive():
++                self._proc.terminate()
++                self._proc.join(0.5)
++        except Exception:
++            pass
++        try:
++            self._conn.close()
++        except Exception:
++            pass
++        try:
++            self._shm.close()
++        except Exception:
++            pass
++        try:
++            self._shm.unlink()
++        except FileNotFoundError:
++            pass
++        except Exception:
++            pass
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        self.close()
+-- 
+2.43.0
+
